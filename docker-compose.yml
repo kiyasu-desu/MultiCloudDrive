@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: mcd-postgres
+    restart: unless-stopped
+    ports:
+      - "${MCD_PG_PORT:-15432}:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-multiclouddrive}
+      POSTGRES_USER: ${POSTGRES_USER:-mcd}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mcd_dev_change_me}
+      TZ: Asia/Shanghai
+    volumes:
+      - mcd_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mcd} -d ${POSTGRES_DB:-multiclouddrive}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    container_name: mcd-minio
+    restart: unless-stopped
+    profiles:
+      - test-storage
+    command: server /data --console-address ":9001"
+    ports:
+      - "${MCD_MINIO_API_PORT:-9000}:9000"
+      - "${MCD_MINIO_CONSOLE_PORT:-9001}:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_change_me}
+    volumes:
+      - mcd_minio_data:/data
+
+  openlist:
+    image: openlistteam/openlist:latest
+    container_name: mcd-openlist
+    restart: unless-stopped
+    profiles:
+      - test-storage
+    ports:
+      - "${MCD_OPENLIST_PORT:-5244}:5244"
+    environment:
+      - UMASK=022
+    volumes:
+      - mcd_openlist_data:/opt/openlist/data
+
+volumes:
+  mcd_pg_data:
+  mcd_minio_data:
+  mcd_openlist_data:
