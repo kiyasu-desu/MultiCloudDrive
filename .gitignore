@@ -1,0 +1,31 @@
+# IDE & OS
+.idea/
+*.iml
+out/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local secrets & environment overrides
+.env
+.env.local
+.env.*.local
+back/src/main/resources/application-local.yml
+back/src/main/resources/application-local.yaml
+back/src/main/resources/application-local.properties
+
+# Local runtime data & test storage
+data/
+storage-local/
+logs/
+*.log
+
+# Back
+back/target/
+.mvn/
+
+# Front
+front/node_modules/
+front/dist/
+front/.vite/
+front/*.tsbuildinfo
