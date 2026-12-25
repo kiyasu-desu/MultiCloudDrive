@@ -19,7 +19,7 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:latest
     container_name: mcd-minio
     restart: unless-stopped
     profiles:
@@ -37,6 +37,7 @@ services:
   openlist:
     image: openlistteam/openlist:latest
     container_name: mcd-openlist
+    user: "0:0"
     restart: unless-stopped
     profiles:
       - test-storage
