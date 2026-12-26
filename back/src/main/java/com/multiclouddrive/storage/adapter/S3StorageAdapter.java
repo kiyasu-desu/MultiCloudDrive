@@ -44,8 +44,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * 基于 MinIO Java SDK 的 S3 兼容对象存储适配器实现
@@ -101,6 +99,11 @@ public class S3StorageAdapter implements StorageAdapter {
      * S3 对象不存在兼容错误码
      */
     private static final String ERROR_CODE_NO_SUCH_OBJECT = "NoSuchObject";
+
+    /**
+     * S3 存储桶不存在错误码
+     */
+    private static final String ERROR_CODE_NO_SUCH_BUCKET = "NoSuchBucket";
 
     /**
      * S3 范围请求非法错误码
@@ -168,30 +171,9 @@ public class S3StorageAdapter implements StorageAdapter {
     private static final String HEADER_CONTENT_RANGE = "Content-Range";
 
     /**
-     * Content-Range 总长度未知通配符
+     * 存储协议标识
      */
-    private static final String CONTENT_RANGE_WILDCARD = "*";
-
-    /**
-     * Content-Range 正则起始偏移捕获组下标
-     */
-    private static final int CONTENT_RANGE_GROUP_START = 1;
-
-    /**
-     * Content-Range 正则结束偏移捕获组下标
-     */
-    private static final int CONTENT_RANGE_GROUP_END = 2;
-
-    /**
-     * Content-Range 正则总长度捕获组下标
-     */
-    private static final int CONTENT_RANGE_GROUP_TOTAL = 3;
-
-    /**
-     * 标准 HTTP 字节范围响应头格式（如 {@code bytes 0-99/500} 或 {@code bytes 0-99/*}）
-     */
-    private static final Pattern CONTENT_RANGE_PATTERN =
-        Pattern.compile("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", Pattern.CASE_INSENSITIVE);
+    private static final String STORAGE_LABEL_S3 = "S3";
 
     /**
      * 存储适配层基础配置属性
@@ -347,7 +329,9 @@ public class S3StorageAdapter implements StorageAdapter {
                 builder.length(length);
             }
             response = client.getObject(builder.build());
-            validateContentRangeHeader(response.headers(), start);
+            Headers headers = response.headers();
+            String contentRange = headers != null ? headers.get(HEADER_CONTENT_RANGE) : null;
+            StoragePathUtils.validateContentRangeHeader(contentRange, start, STORAGE_LABEL_S3);
             InputStream bounded = new BoundedInputStream(response, maxBytes);
             handoff = true;
             return bounded;
@@ -522,39 +506,6 @@ public class S3StorageAdapter implements StorageAdapter {
     }
 
     /**
-     * 校验 S3 分片读取响应的 {@code Content-Range} 头，防止不兼容服务端忽略 Range 返回全量对象
-     *
-     * @param headers       上游响应头
-     * @param expectedStart 请求的起始字节偏移（含）
-     */
-    private void validateContentRangeHeader(Headers headers, long expectedStart) {
-        String contentRange = headers != null ? headers.get(HEADER_CONTENT_RANGE) : null;
-        if (contentRange == null || contentRange.isBlank()) {
-            throw StorageException.unavailable("S3 服务端不支持 Range 分片读取");
-        }
-        Matcher matcher = CONTENT_RANGE_PATTERN.matcher(contentRange.trim());
-        if (!matcher.matches()) {
-            throw StorageException.unavailable("S3 服务端返回的 Content-Range 格式非法");
-        }
-        try {
-            long respStart = Long.parseLong(matcher.group(CONTENT_RANGE_GROUP_START));
-            long respEnd = Long.parseLong(matcher.group(CONTENT_RANGE_GROUP_END));
-            if (respStart != expectedStart || respEnd < respStart) {
-                throw StorageException.unavailable("S3 服务端返回的 Range 区间与请求不匹配");
-            }
-            String totalToken = matcher.group(CONTENT_RANGE_GROUP_TOTAL);
-            if (!CONTENT_RANGE_WILDCARD.equals(totalToken)) {
-                long total = Long.parseLong(totalToken);
-                if (respEnd >= total) {
-                    throw StorageException.unavailable("S3 服务端返回的 Range 区间超出对象总长度");
-                }
-            }
-        } catch (NumberFormatException ex) {
-            throw StorageException.unavailable("S3 服务端返回的 Content-Range 数值非法", ex);
-        }
-    }
-
-    /**
      * 静默关闭未移交调用方的响应输入流
      *
      * @param stream 待关闭输入流，为空时忽略
@@ -603,9 +554,13 @@ public class S3StorageAdapter implements StorageAdapter {
     }
 
     private boolean isNotFoundError(String code, int status) {
-        return ERROR_CODE_NO_SUCH_KEY.equals(code)
-            || ERROR_CODE_NO_SUCH_OBJECT.equals(code)
-            || status == HTTP_NOT_FOUND;
+        if (ERROR_CODE_NO_SUCH_BUCKET.equals(code)) {
+            return false;
+        }
+        if (ERROR_CODE_NO_SUCH_KEY.equals(code) || ERROR_CODE_NO_SUCH_OBJECT.equals(code)) {
+            return true;
+        }
+        return status == HTTP_NOT_FOUND && ERROR_CODE_UNKNOWN.equals(code);
     }
 
     private String extractErrorCode(ErrorResponseException ex) {

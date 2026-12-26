@@ -504,6 +504,28 @@ class S3StorageAdapterTest {
     }
 
     /**
+     * 验证 NoSuchBucket（HTTP 404）不会被误吞为幂等删除成功或误判为对象不存在
+     *
+     * @throws Exception 模拟异常抛出时声明
+     */
+    @Test
+    void shouldNotTreatNoSuchBucket404AsObjectNotFound() throws Exception {
+        doThrow(errorResponseException("NoSuchBucket", HTTP_NOT_FOUND, "bucket missing"))
+            .when(mockClient).removeObject(any(RemoveObjectArgs.class));
+        assertThatThrownBy(() -> adapter.delete(baseConfig, "docs/a.txt"))
+            .isInstanceOf(StorageException.class)
+            .extracting(ex -> ((StorageException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+
+        when(mockClient.getObject(any(GetObjectArgs.class)))
+            .thenThrow(errorResponseException("NoSuchBucket", HTTP_NOT_FOUND, "bucket missing"));
+        assertThatThrownBy(() -> adapter.openStream(baseConfig, "docs/a.txt"))
+            .isInstanceOf(StorageException.class)
+            .extracting(ex -> ((StorageException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+    }
+
+    /**
      * 验证递归列举自动携带基准前缀、剥离前缀、过滤目录占位并剥离 ETag 引号
      */
     @Test

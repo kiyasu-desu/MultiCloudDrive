@@ -258,6 +258,11 @@ class WebDavStorageAdapterTest {
     private AtomicBoolean returnOversizedPartialBody;
 
     /**
+     * 控制 GET 在 206 响应中是否返回起始偏移不匹配的 Content-Range 头
+     */
+    private AtomicBoolean returnMismatchedContentRange;
+
+    /**
      * 控制 PUT 响应前模拟延迟（毫秒）
      */
     private AtomicLong putDelayMs;
@@ -294,6 +299,7 @@ class WebDavStorageAdapterTest {
         forceServerErrorOnGet = new AtomicBoolean(false);
         ignoreRangeAndReturnFullBody = new AtomicBoolean(false);
         returnOversizedPartialBody = new AtomicBoolean(false);
+        returnMismatchedContentRange = new AtomicBoolean(false);
         putDelayMs = new AtomicLong(0L);
         quotaPropfindDelayMs = new AtomicLong(0L);
 
@@ -640,6 +646,22 @@ class WebDavStorageAdapterTest {
     }
 
     /**
+     * 验证服务端返回 206 但 Content-Range 起始偏移与请求不匹配时拒绝移交流
+     */
+    @Test
+    void shouldRejectWebDav206WithMismatchedContentRangeOffset() {
+        String key = "range/mismatched-206.txt";
+        byte[] data = "0123456789abcdefghijklmnopqrstuvwxyz".getBytes(StandardCharsets.UTF_8);
+        adapter.upload(baseConfig, key, new ByteArrayInputStream(data), data.length);
+
+        returnMismatchedContentRange.set(true);
+        assertThatThrownBy(() -> adapter.openRangeStream(baseConfig, key, RANGE_START, RANGE_END))
+            .isInstanceOf(StorageException.class)
+            .extracting(ex -> ((StorageException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+    }
+
+    /**
      * 验证上传请求使用 writeTimeoutMs 作为底层 Socket 超时而非 readTimeoutMs
      *
      * @throws IOException 读取上传内容失败时抛出
@@ -899,9 +921,10 @@ class WebDavStorageAdapterTest {
             }
             int sliceEndExclusive = returnOversizedPartialBody.get() ? file.content().length : end + 1;
             byte[] slice = Arrays.copyOfRange(file.content(), start, sliceEndExclusive);
-            int contentRangeEnd = sliceEndExclusive - 1;
+            int contentRangeStart = returnMismatchedContentRange.get() ? 0 : start;
+            int contentRangeEnd = returnMismatchedContentRange.get() ? (end - start) : (sliceEndExclusive - 1);
             exchange.getResponseHeaders().set("Content-Range",
-                "bytes " + start + "-" + contentRangeEnd + "/" + file.content().length);
+                "bytes " + contentRangeStart + "-" + contentRangeEnd + "/" + file.content().length);
             exchange.sendResponseHeaders(HTTP_PARTIAL_CONTENT, slice.length);
             exchange.getResponseBody().write(slice);
             return;

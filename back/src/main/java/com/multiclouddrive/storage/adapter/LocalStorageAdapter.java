@@ -136,6 +136,9 @@ public class LocalStorageAdapter implements StorageAdapter {
         Path realRoot = requireExistingRoot(config);
         Path target = resolveSafePath(realRoot, key);
         assertNoEscapingPath(realRoot, target);
+        if (isTempUploadFile(target)) {
+            throw StorageException.badRequest("目标文件名命中本地存储内部临时文件保留模式");
+        }
 
         if (Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) {
             throw StorageException.badRequest("目标路径为已有目录，不能覆盖写入文件");
@@ -238,6 +241,9 @@ public class LocalStorageAdapter implements StorageAdapter {
             return List.of();
         }
         if (Files.isRegularFile(scanRoot, LinkOption.NOFOLLOW_LINKS)) {
+            if (isTempUploadFile(scanRoot)) {
+                return List.of();
+            }
             return List.of(buildRemoteEntry(realRoot, scanRoot));
         }
 
@@ -366,7 +372,11 @@ public class LocalStorageAdapter implements StorageAdapter {
     }
 
     private boolean isTempUploadFile(Path file) {
-        String name = file.getFileName().toString();
+        Path fileName = file.getFileName();
+        if (fileName == null) {
+            return false;
+        }
+        String name = fileName.toString();
         return name.startsWith(TEMP_FILE_PREFIX) && name.endsWith(TEMP_FILE_SUFFIX);
     }
 

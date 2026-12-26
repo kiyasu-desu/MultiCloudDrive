@@ -338,6 +338,21 @@ class LocalStorageAdapterTest {
     }
 
     /**
+     * 验证上传键名命中本地内部临时文件保留模式时被拒绝且不落盘
+     */
+    @Test
+    void shouldRejectUploadMatchingReservedTempFilePattern() {
+        String reservedKey = "docs/.mcd-upload-user.tmp";
+        byte[] content = "reserved-name-payload".getBytes(StandardCharsets.UTF_8);
+
+        assertThatThrownBy(() -> adapter.upload(localConfig, reservedKey, new ByteArrayInputStream(content), content.length))
+            .isInstanceOf(StorageException.class)
+            .extracting(ex -> ((StorageException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.BAD_REQUEST);
+        assertThat(sandboxRoot.resolve(reservedKey)).doesNotExist();
+    }
+
+    /**
      * 验证拦截路径穿越、盘符/UNC 路径以及指向沙箱外部的符号链接或 NTFS 目录联接
      *
      * @throws Exception 创建外部文件或链接失败时抛出

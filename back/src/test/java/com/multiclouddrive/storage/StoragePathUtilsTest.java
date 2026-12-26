@@ -207,4 +207,30 @@ class StoragePathUtilsTest {
                 .extracting(ex -> ((StorageException) ex).getErrorCode())
                 .isEqualTo(ErrorCode.BAD_REQUEST);
     }
+
+    /**
+     * 验证 Content-Range 响应头校验覆盖合法格式（精确总长与通配符）及异常边界
+     */
+    @Test
+    void shouldValidateContentRangeHeaderStrictly() {
+        StoragePathUtils.validateContentRangeHeader("bytes 10-19/100", 10L, "S3");
+        StoragePathUtils.validateContentRangeHeader("bytes 10-19/*", 10L, "WebDAV");
+
+        assertThatThrownBy(() -> StoragePathUtils.validateContentRangeHeader(null, 10L, "S3"))
+                .isInstanceOf(StorageException.class)
+                .extracting(ex -> ((StorageException) ex).getErrorCode())
+                .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+        assertThatThrownBy(() -> StoragePathUtils.validateContentRangeHeader("items 10-19/100", 10L, "WebDAV"))
+                .isInstanceOf(StorageException.class)
+                .extracting(ex -> ((StorageException) ex).getErrorCode())
+                .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+        assertThatThrownBy(() -> StoragePathUtils.validateContentRangeHeader("bytes 0-19/100", 10L, "WebDAV"))
+                .isInstanceOf(StorageException.class)
+                .extracting(ex -> ((StorageException) ex).getErrorCode())
+                .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+        assertThatThrownBy(() -> StoragePathUtils.validateContentRangeHeader("bytes 10-100/100", 10L, "S3"))
+                .isInstanceOf(StorageException.class)
+                .extracting(ex -> ((StorageException) ex).getErrorCode())
+                .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+    }
 }

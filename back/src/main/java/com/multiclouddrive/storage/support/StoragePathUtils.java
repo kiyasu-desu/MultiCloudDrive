@@ -49,6 +49,32 @@ public final class StoragePathUtils {
      */
     private static final Pattern DRIVE_PREFIX_PATTERN = Pattern.compile("^[A-Za-z]:.*$");
 
+    /**
+     * Content-Range 总长度未知通配符
+     */
+    private static final String CONTENT_RANGE_WILDCARD = "*";
+
+    /**
+     * Content-Range 正则起始偏移捕获组下标
+     */
+    private static final int CONTENT_RANGE_GROUP_START = 1;
+
+    /**
+     * Content-Range 正则结束偏移捕获组下标
+     */
+    private static final int CONTENT_RANGE_GROUP_END = 2;
+
+    /**
+     * Content-Range 正则总长度捕获组下标
+     */
+    private static final int CONTENT_RANGE_GROUP_TOTAL = 3;
+
+    /**
+     * 标准 HTTP 字节范围响应头格式（如 {@code bytes 0-99/500} 或 {@code bytes 0-99/*}）
+     */
+    private static final Pattern CONTENT_RANGE_PATTERN =
+        Pattern.compile("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", Pattern.CASE_INSENSITIVE);
+
     private StoragePathUtils() {
     }
 
@@ -166,6 +192,40 @@ public final class StoragePathUtils {
         validateRange(start, end);
         long diff = end - start;
         return diff == Long.MAX_VALUE ? Long.MAX_VALUE : diff + 1L;
+    }
+
+    /**
+     * 校验远端存储返回的 {@code Content-Range} 响应头是否与请求起始偏移匹配
+     *
+     * @param contentRange  响应头原始值
+     * @param expectedStart 请求的起始字节偏移（含）
+     * @param storageLabel  存储类型标识
+     * @throws StorageException 响应头缺失、格式非法或区间不匹配时抛出
+     */
+    public static void validateContentRangeHeader(String contentRange, long expectedStart, String storageLabel) {
+        if (contentRange == null || contentRange.isBlank()) {
+            throw StorageException.unavailable(storageLabel + " 服务端不支持 Range 分片读取");
+        }
+        var matcher = CONTENT_RANGE_PATTERN.matcher(contentRange.trim());
+        if (!matcher.matches()) {
+            throw StorageException.unavailable(storageLabel + " 服务端返回的 Content-Range 格式非法");
+        }
+        try {
+            long respStart = Long.parseLong(matcher.group(CONTENT_RANGE_GROUP_START));
+            long respEnd = Long.parseLong(matcher.group(CONTENT_RANGE_GROUP_END));
+            if (respStart != expectedStart || respEnd < respStart) {
+                throw StorageException.unavailable(storageLabel + " 服务端返回的 Range 区间与请求不匹配");
+            }
+            String totalToken = matcher.group(CONTENT_RANGE_GROUP_TOTAL);
+            if (!CONTENT_RANGE_WILDCARD.equals(totalToken)) {
+                long total = Long.parseLong(totalToken);
+                if (respEnd >= total) {
+                    throw StorageException.unavailable(storageLabel + " 服务端返回的 Range 区间超出对象总长度");
+                }
+            }
+        } catch (NumberFormatException ex) {
+            throw StorageException.unavailable(storageLabel + " 服务端返回的 Content-Range 数值非法", ex);
+        }
     }
 
     /**

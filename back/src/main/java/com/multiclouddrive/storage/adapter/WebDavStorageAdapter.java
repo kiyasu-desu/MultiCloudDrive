@@ -17,6 +17,7 @@ import com.multiclouddrive.storage.model.StorageType;
 import com.multiclouddrive.storage.support.BoundedInputStream;
 import com.multiclouddrive.storage.support.StoragePathUtils;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.http.Header;
 import org.apache.http.HttpEntity;
 import org.apache.http.HttpResponse;
 import org.apache.http.StatusLine;
@@ -84,6 +85,16 @@ public class WebDavStorageAdapter implements StorageAdapter {
      * HTTP Range 请求头名称
      */
     private static final String HEADER_RANGE = "Range";
+
+    /**
+     * HTTP Content-Range 响应头名称
+     */
+    private static final String HEADER_CONTENT_RANGE = "Content-Range";
+
+    /**
+     * 存储协议标识
+     */
+    private static final String STORAGE_LABEL_WEBDAV = "WebDAV";
 
     /**
      * Range 字节单位前缀
@@ -291,7 +302,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
         try {
             sardine = clientFactory.create(config, endpointUri, storageProperties.getReadTimeoutMs());
             InputStream stream = sardine instanceof RangeAwareSardineImpl rangeAware
-                ? rangeAware.getRange(fileUrl, rangeHeader)
+                ? rangeAware.getRange(fileUrl, rangeHeader, start)
                 : sardine.get(fileUrl, Map.of(HEADER_RANGE, rangeHeader));
             return new ClosingSardineInputStream(new BoundedInputStream(stream, maxBytes), sardine);
         } catch (StorageException ex) {
@@ -836,14 +847,15 @@ public class WebDavStorageAdapter implements StorageAdapter {
         }
 
         /**
-         * 执行带 {@code Range} 请求头的 GET 请求，仅接受 {@code 206 Partial Content}
+         * 执行带 {@code Range} 请求头的 GET 请求，仅接受 {@code 206 Partial Content} 且校验 {@code Content-Range}
          *
-         * @param url         目标资源 URL
-         * @param rangeHeader Range 请求头值
+         * @param url           目标资源 URL
+         * @param rangeHeader   Range 请求头值
+         * @param expectedStart 请求的起始字节偏移（含）
          * @return 分片响应输入流
          * @throws IOException 底层网络异常或非 2xx 响应时抛出
          */
-        private InputStream getRange(String url, String rangeHeader) throws IOException {
+        private InputStream getRange(String url, String rangeHeader, long expectedStart) throws IOException {
             HttpGet get = new HttpGet(url);
             get.addHeader(HEADER_RANGE, rangeHeader);
             HttpResponse response = execute(get);
@@ -852,6 +864,9 @@ public class WebDavStorageAdapter implements StorageAdapter {
                 StatusLine statusLine = response.getStatusLine();
                 int statusCode = statusLine != null ? statusLine.getStatusCode() : HTTP_STATUS_UNKNOWN;
                 if (statusCode == HTTP_PARTIAL_CONTENT) {
+                    Header contentRangeHeader = response.getFirstHeader(HEADER_CONTENT_RANGE);
+                    String contentRange = contentRangeHeader != null ? contentRangeHeader.getValue() : null;
+                    StoragePathUtils.validateContentRangeHeader(contentRange, expectedStart, STORAGE_LABEL_WEBDAV);
                     HttpEntity entity = response.getEntity();
                     if (entity == null) {
                         return InputStream.nullInputStream();
