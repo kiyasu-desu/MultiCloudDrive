@@ -244,6 +244,29 @@ class S3StorageAdapterTest {
     }
 
     /**
+     * 验证 pathStyleAccess 在 null、false 与 true 之间切换时均会重建缓存客户端
+     *
+     * @throws Exception 模拟客户端调用失败时声明
+     */
+    @Test
+    void shouldRebuildCachedClientWhenPathStyleChangesBetweenNullAndFalse() throws Exception {
+        when(mockClient.bucketExists(any(BucketExistsArgs.class))).thenReturn(true);
+
+        StorageConfig nullPathStyle = baseConfig.toBuilder().pathStyleAccess(null).build();
+        adapter.probe(nullPathStyle);
+        adapter.probe(nullPathStyle);
+        assertThat(factoryCallCount.get()).isEqualTo(1);
+
+        StorageConfig falsePathStyle = baseConfig.toBuilder().pathStyleAccess(Boolean.FALSE).build();
+        adapter.probe(falsePathStyle);
+        assertThat(factoryCallCount.get()).isEqualTo(2);
+
+        StorageConfig truePathStyle = baseConfig.toBuilder().pathStyleAccess(Boolean.TRUE).build();
+        adapter.probe(truePathStyle);
+        assertThat(factoryCallCount.get()).isEqualTo(3);
+    }
+
+    /**
      * 验证已知长度与未知长度流上传均正确拼接基准前缀与分片参数
      *
      * @throws Exception 捕获参数异常时声明

@@ -5,6 +5,8 @@ import com.github.sardine.DavResource;
 import com.github.sardine.Sardine;
 import com.github.sardine.impl.SardineException;
 import com.github.sardine.impl.SardineImpl;
+import com.github.sardine.impl.io.ContentLengthInputStream;
+import com.github.sardine.impl.io.HttpMethodReleaseInputStream;
 import com.multiclouddrive.config.StorageProperties;
 import com.multiclouddrive.storage.StorageAdapter;
 import com.multiclouddrive.storage.exception.StorageException;
@@ -14,7 +16,12 @@ import com.multiclouddrive.storage.model.StorageProbeResult;
 import com.multiclouddrive.storage.model.StorageType;
 import com.multiclouddrive.storage.support.StoragePathUtils;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.http.HttpEntity;
+import org.apache.http.HttpResponse;
+import org.apache.http.StatusLine;
 import org.apache.http.client.config.RequestConfig;
+import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.HttpGet;
 import org.apache.http.impl.client.HttpClientBuilder;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -34,6 +41,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -98,6 +106,26 @@ public class WebDavStorageAdapter implements StorageAdapter {
     private static final int DEPTH_ONE = 1;
 
     /**
+     * 无法获取响应状态行时的默认 HTTP 状态码
+     */
+    private static final int HTTP_STATUS_UNKNOWN = 0;
+
+    /**
+     * HTTP 200 状态码
+     */
+    private static final int HTTP_OK = 200;
+
+    /**
+     * HTTP 206 部分内容状态码
+     */
+    private static final int HTTP_PARTIAL_CONTENT = 206;
+
+    /**
+     * HTTP 300 多重选择状态码
+     */
+    private static final int HTTP_MULTIPLE_CHOICES = 300;
+
+    /**
      * HTTP 404 状态码
      */
     private static final int HTTP_NOT_FOUND = 404;
@@ -111,6 +139,11 @@ public class WebDavStorageAdapter implements StorageAdapter {
      * HTTP 416 状态码
      */
     private static final int HTTP_RANGE_NOT_SATISFIABLE = 416;
+
+    /**
+     * 输入流读取结束标识
+     */
+    private static final int STREAM_EOF = -1;
 
     /**
      * ETag 首尾双引号字符
@@ -177,7 +210,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
             URI endpointUri = validateAndParseEndpoint(config);
             String basePrefix = StoragePathUtils.normalizePrefix(config.getBasePath());
             String baseUrl = buildResourceUrl(endpointUri, basePrefix, "", true);
-            sardine = clientFactory.create(config, endpointUri);
+            sardine = clientFactory.create(config, endpointUri, storageProperties.getReadTimeoutMs());
 
             sardine.list(baseUrl, DEPTH_ZERO);
             long latencyMs = elapsedMillis(startNanos);
@@ -214,7 +247,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
 
         Sardine sardine = null;
         try {
-            sardine = clientFactory.create(config, endpointUri);
+            sardine = clientFactory.create(config, endpointUri, storageProperties.getWriteTimeoutMs());
             ensureParentCollections(sardine, endpointUri, basePrefix, normalizedKey);
             if (size >= 0L) {
                 sardine.put(fileUrl, in, DEFAULT_CONTENT_TYPE, false, size);
@@ -237,7 +270,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
 
         Sardine sardine = null;
         try {
-            sardine = clientFactory.create(config, endpointUri);
+            sardine = clientFactory.create(config, endpointUri, storageProperties.getReadTimeoutMs());
             InputStream stream = sardine.get(fileUrl);
             return new ClosingSardineInputStream(stream, sardine);
         } catch (StorageException ex) {
@@ -256,13 +289,16 @@ public class WebDavStorageAdapter implements StorageAdapter {
         String basePrefix = StoragePathUtils.normalizePrefix(config.getBasePath());
         String normalizedKey = StoragePathUtils.normalizeRelativeKey(key);
         String fileUrl = buildResourceUrl(endpointUri, basePrefix, normalizedKey, false);
-        Map<String, String> headers = Map.of(HEADER_RANGE, RANGE_BYTES_PREFIX + start + RANGE_SEPARATOR + end);
+        String rangeHeader = RANGE_BYTES_PREFIX + start + RANGE_SEPARATOR + end;
+        long maxBytes = computeMaxRangeBytes(start, end);
 
         Sardine sardine = null;
         try {
-            sardine = clientFactory.create(config, endpointUri);
-            InputStream stream = sardine.get(fileUrl, headers);
-            return new ClosingSardineInputStream(stream, sardine);
+            sardine = clientFactory.create(config, endpointUri, storageProperties.getReadTimeoutMs());
+            InputStream stream = sardine instanceof RangeAwareSardineImpl rangeAware
+                ? rangeAware.getRange(fileUrl, rangeHeader)
+                : sardine.get(fileUrl, Map.of(HEADER_RANGE, rangeHeader));
+            return new ClosingSardineInputStream(new LimitedInputStream(stream, maxBytes), sardine);
         } catch (StorageException ex) {
             shutdownQuietly(sardine);
             throw ex;
@@ -281,7 +317,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
 
         Sardine sardine = null;
         try {
-            sardine = clientFactory.create(config, endpointUri);
+            sardine = clientFactory.create(config, endpointUri, storageProperties.getReadTimeoutMs());
             sardine.delete(fileUrl);
         } catch (SardineException ex) {
             if (ex.getStatusCode() == HTTP_NOT_FOUND) {
@@ -304,7 +340,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
 
         Sardine sardine = null;
         try {
-            sardine = clientFactory.create(config, endpointUri);
+            sardine = clientFactory.create(config, endpointUri, storageProperties.getReadTimeoutMs());
             List<DavResource> initial = listWithPrefixFallback(sardine, endpointUri, basePrefix, subPrefix);
             if (initial == null) {
                 return List.of();
@@ -488,20 +524,37 @@ public class WebDavStorageAdapter implements StorageAdapter {
     }
 
     /**
-     * 构建默认 WebDAV 客户端
+     * 计算闭区间 {@code [start, end]} 的最大字节数，避免 {@code Long.MAX_VALUE} 边界溢出
      *
-     * @param config      存储配置
-     * @param endpointUri WebDAV 端点地址
+     * @param start 起始字节偏移（含）
+     * @param end   结束字节偏移（含）
+     * @return 最大允许读取字节数
+     */
+    private long computeMaxRangeBytes(long start, long end) {
+        long diff = end - start;
+        return diff == Long.MAX_VALUE ? Long.MAX_VALUE : diff + 1L;
+    }
+
+    /**
+     * 构建默认 WebDAV 客户端
+     * <br>
+     * 上传路径传入 {@code writeTimeoutMs}，其余读/探活/列举/删除路径传入 {@code readTimeoutMs}。
+     * 注意：Sardine 5.13 底层依赖 Apache HttpClient 4.5 阻塞 Socket，无独立于 {@code SO_TIMEOUT}
+     * 的内核写超时参数；此处通过为上传客户端单独设置 {@code writeTimeoutMs} 保证配置生效，
+     * 避免大文件落盘响应因较短的 {@code readTimeoutMs} 被误中断。
+     *
+     * @param config          存储配置
+     * @param endpointUri     WebDAV 端点地址
+     * @param socketTimeoutMs 当前操作使用的 Socket 超时时间（毫秒）
      * @return 默认 Sardine 客户端实例
      * @throws StorageException WebDAV 端点 URL 解析失败时抛出
      */
-    private Sardine buildDefaultClient(StorageConfig config, URI endpointUri) {
+    private Sardine buildDefaultClient(StorageConfig config, URI endpointUri, int socketTimeoutMs) {
         int connectTimeoutMs = storageProperties.getConnectTimeoutMs();
-        int readTimeoutMs = storageProperties.getReadTimeoutMs();
         RequestConfig requestConfig = RequestConfig.custom()
             .setConnectTimeout(connectTimeoutMs)
             .setConnectionRequestTimeout(connectTimeoutMs)
-            .setSocketTimeout(readTimeoutMs)
+            .setSocketTimeout(socketTimeoutMs)
             .build();
         HttpClientBuilder builder = HttpClientBuilder.create()
             .setDefaultRequestConfig(requestConfig);
@@ -509,7 +562,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
         String username = config.getUsername();
         if (username != null && !username.isBlank()) {
             String password = config.getPassword() != null ? config.getPassword() : "";
-            SardineImpl sardine = new SardineImpl(builder, username.trim(), password);
+            RangeAwareSardineImpl sardine = new RangeAwareSardineImpl(builder, username.trim(), password);
             try {
                 sardine.enablePreemptiveAuthentication(endpointUri.toURL());
             } catch (IOException ex) {
@@ -518,7 +571,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
             }
             return sardine;
         }
-        return new SardineImpl(builder);
+        return new RangeAwareSardineImpl(builder);
     }
 
     /**
@@ -758,13 +811,183 @@ public class WebDavStorageAdapter implements StorageAdapter {
     interface SardineClientFactory {
 
         /**
-         * 根据配置与解析后的端点 URI 创建 Sardine 客户端
+         * 根据配置、端点 URI 与当前操作 Socket 超时时间创建 Sardine 客户端
          *
-         * @param config      运行时 WebDAV 配置
-         * @param endpointUri 校验后的端点 URI
+         * @param config          运行时 WebDAV 配置
+         * @param endpointUri     校验后的端点 URI
+         * @param socketTimeoutMs Socket 超时时间（毫秒）
          * @return Sardine 客户端实例
          */
-        Sardine create(StorageConfig config, URI endpointUri);
+        Sardine create(StorageConfig config, URI endpointUri, int socketTimeoutMs);
+    }
+
+    /**
+     * 扩展 {@link SardineImpl} 以校验 HTTP Range 响应状态码的客户端实现
+     * <br>
+     * 仅接受 {@code 206 Partial Content}；服务端忽略 Range 返回其他 {@code 2xx}（如 {@code 200 OK}）时
+     * 立即中止连接并抛出 {@link StorageException}，避免下载全量文件
+     */
+    private static final class RangeAwareSardineImpl extends SardineImpl {
+
+        /**
+         * 构造无认证的 Range 校验 WebDAV 客户端
+         *
+         * @param builder HTTP 客户端构建器
+         */
+        private RangeAwareSardineImpl(HttpClientBuilder builder) {
+            super(builder);
+        }
+
+        /**
+         * 构造带 Basic 认证的 Range 校验 WebDAV 客户端
+         *
+         * @param builder  HTTP 客户端构建器
+         * @param username 认证用户名
+         * @param password 认证密码
+         */
+        private RangeAwareSardineImpl(HttpClientBuilder builder, String username, String password) {
+            super(builder, username, password);
+        }
+
+        /**
+         * 执行带 {@code Range} 请求头的 GET 请求，仅接受 {@code 206 Partial Content}
+         *
+         * @param url         目标资源 URL
+         * @param rangeHeader Range 请求头值
+         * @return 分片响应输入流
+         * @throws IOException 底层网络异常或非 2xx 响应时抛出
+         */
+        private InputStream getRange(String url, String rangeHeader) throws IOException {
+            HttpGet get = new HttpGet(url);
+            get.addHeader(HEADER_RANGE, rangeHeader);
+            HttpResponse response = execute(get);
+            boolean handoff = false;
+            try {
+                StatusLine statusLine = response.getStatusLine();
+                int statusCode = statusLine != null ? statusLine.getStatusCode() : HTTP_STATUS_UNKNOWN;
+                if (statusCode == HTTP_PARTIAL_CONTENT) {
+                    HttpEntity entity = response.getEntity();
+                    if (entity == null) {
+                        return InputStream.nullInputStream();
+                    }
+                    InputStream stream = new ContentLengthInputStream(
+                        new HttpMethodReleaseInputStream(response),
+                        entity.getContentLength()
+                    );
+                    handoff = true;
+                    return stream;
+                }
+                if (statusCode >= HTTP_OK && statusCode < HTTP_MULTIPLE_CHOICES) {
+                    throw StorageException.unavailable("WebDAV 服务端不支持 Range 分片读取");
+                }
+                String reason = statusLine != null ? statusLine.getReasonPhrase() : "";
+                throw new SardineException("Unexpected response", statusCode, reason);
+            } finally {
+                if (!handoff) {
+                    abortAndCloseQuietly(get, response);
+                }
+            }
+        }
+
+        /**
+         * 中止未移交的 HTTP GET 请求并静默关闭底层响应，避免触发全量响应体消费
+         *
+         * @param get      待中止的请求对象
+         * @param response 待关闭的 HTTP 响应对象
+         */
+        private void abortAndCloseQuietly(HttpGet get, HttpResponse response) {
+            get.abort();
+            if (response instanceof CloseableHttpResponse closeable) {
+                try {
+                    closeable.close();
+                } catch (IOException ex) {
+                    log.debug("关闭 WebDAV Range 响应连接失败: {}", ex.getClass().getSimpleName());
+                }
+            }
+        }
+    }
+
+    /**
+     * 限制最大可读字节数的输入流包装器，用于防止服务端返回超出请求 Range 长度的字节
+     */
+    private static final class LimitedInputStream extends FilterInputStream {
+
+        /**
+         * 剩余允许读取的最大字节数
+         */
+        private long remaining;
+
+        /**
+         * 构造上界受限输入流
+         *
+         * @param delegate 底层输入流
+         * @param maxBytes 允许读取的最大字节数
+         */
+        private LimitedInputStream(InputStream delegate, long maxBytes) {
+            super(delegate);
+            this.remaining = Math.max(0L, maxBytes);
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (remaining <= 0L) {
+                return STREAM_EOF;
+            }
+            int value = super.read();
+            if (value != STREAM_EOF) {
+                remaining--;
+            }
+            return value;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            Objects.checkFromIndexSize(off, len, b.length);
+            if (len == 0) {
+                return 0;
+            }
+            if (remaining <= 0L) {
+                return STREAM_EOF;
+            }
+            int toRead = (int) Math.min(len, remaining);
+            int read = super.read(b, off, toRead);
+            if (read > 0) {
+                remaining -= read;
+            }
+            return read;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            if (n <= 0L || remaining <= 0L) {
+                return 0L;
+            }
+            long skipped = super.skip(Math.min(n, remaining));
+            if (skipped > 0L) {
+                remaining -= skipped;
+            }
+            return skipped;
+        }
+
+        @Override
+        public int available() throws IOException {
+            return (int) Math.min(super.available(), remaining);
+        }
+
+        @Override
+        public boolean markSupported() {
+            return false;
+        }
+
+        @Override
+        public synchronized void mark(int readlimit) {
+            // 不支持 mark/reset，避免重置后破坏 remaining 计数
+        }
+
+        @Override
+        public synchronized void reset() throws IOException {
+            throw new IOException("不支持 mark/reset 操作");
+        }
     }
 
     /**

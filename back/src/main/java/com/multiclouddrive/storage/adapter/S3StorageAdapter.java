@@ -528,7 +528,7 @@ public class S3StorageAdapter implements StorageAdapter {
             safeString(config.getBucket()),
             safeString(config.getAccessKey()),
             safeString(config.getSecretKey()),
-            String.valueOf(Boolean.TRUE.equals(config.getPathStyleAccess()))
+            String.valueOf(config.getPathStyleAccess())
         );
         try {
             MessageDigest digest = MessageDigest.getInstance(FINGERPRINT_HASH_ALGORITHM);

@@ -35,6 +35,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -157,6 +158,36 @@ class WebDavStorageAdapterTest {
     private static final long UNKNOWN_SIZE = -1L;
 
     /**
+     * 测试用连接超时时间（毫秒）
+     */
+    private static final int TEST_CONNECT_TIMEOUT_MS = 1_000;
+
+    /**
+     * 测试用短读写超时时间（毫秒）
+     */
+    private static final int SHORT_TIMEOUT_MS = 150;
+
+    /**
+     * 测试用长读写超时时间（毫秒）
+     */
+    private static final int LONG_TIMEOUT_MS = 2_000;
+
+    /**
+     * 模拟慢速上传响应延迟（毫秒），介于短超时与长超时之间
+     */
+    private static final long SLOW_PUT_DELAY_MS = 400L;
+
+    /**
+     * 工厂超时断言用读取超时时间（毫秒）
+     */
+    private static final int RECORDED_READ_TIMEOUT_MS = 1_200;
+
+    /**
+     * 工厂超时断言用写入超时时间（毫秒）
+     */
+    private static final int RECORDED_WRITE_TIMEOUT_MS = 3_400;
+
+    /**
      * 本地嵌入式 WebDAV 测试服务端
      */
     private HttpServer server;
@@ -197,6 +228,21 @@ class WebDavStorageAdapterTest {
     private AtomicBoolean forceServerErrorOnGet;
 
     /**
+     * 控制 GET 是否忽略 Range 头直接返回 200 全量内容
+     */
+    private AtomicBoolean ignoreRangeAndReturnFullBody;
+
+    /**
+     * 控制 GET 是否返回超出请求区间长度的 206 响应体
+     */
+    private AtomicBoolean returnOversizedPartialBody;
+
+    /**
+     * 控制 PUT 响应前模拟延迟（毫秒）
+     */
+    private AtomicLong putDelayMs;
+
+    /**
      * 默认 WebDAV 存储源配置
      */
     private StorageConfig baseConfig;
@@ -221,6 +267,9 @@ class WebDavStorageAdapterTest {
         recordedPutAuthHeaders = new CopyOnWriteArrayList<>();
         includeQuotaProps = new AtomicBoolean(true);
         forceServerErrorOnGet = new AtomicBoolean(false);
+        ignoreRangeAndReturnFullBody = new AtomicBoolean(false);
+        returnOversizedPartialBody = new AtomicBoolean(false);
+        putDelayMs = new AtomicLong(0L);
 
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext(DAV_ROOT, this::handleDavRequest);
@@ -361,7 +410,7 @@ class WebDavStorageAdapterTest {
         AtomicInteger createdCount = new AtomicInteger();
         WebDavStorageAdapter observableAdapter = new WebDavStorageAdapter(
             new StorageProperties(),
-            (cfg, uri) -> {
+            (cfg, uri, socketTimeoutMs) -> {
                 createdCount.incrementAndGet();
                 return observableOk;
             }
@@ -378,7 +427,7 @@ class WebDavStorageAdapterTest {
         when(observableFail.get(anyString(), anyMap())).thenThrow(new IOException("boom"));
         WebDavStorageAdapter failingAdapter = new WebDavStorageAdapter(
             new StorageProperties(),
-            (cfg, uri) -> observableFail
+            (cfg, uri, socketTimeoutMs) -> observableFail
         );
         assertThatThrownBy(() -> failingAdapter.openRangeStream(baseConfig, key, 0L, 1L))
             .isInstanceOf(StorageException.class)
@@ -483,6 +532,115 @@ class WebDavStorageAdapterTest {
             .isInstanceOf(StorageException.class)
             .extracting(ex -> ((StorageException) ex).getErrorCode())
             .isEqualTo(ErrorCode.BAD_REQUEST);
+    }
+
+    /**
+     * 验证服务端忽略 Range 并返回 200 OK 时拒绝返回全量流
+     */
+    @Test
+    void shouldRejectRangeStreamWhenServerIgnoresRangeWithHttp200() {
+        String key = "range/ignored-200.txt";
+        byte[] data = "0123456789abcdefghijklmnopqrstuvwxyz".getBytes(StandardCharsets.UTF_8);
+        adapter.upload(baseConfig, key, new ByteArrayInputStream(data), data.length);
+
+        ignoreRangeAndReturnFullBody.set(true);
+        assertThatThrownBy(() -> adapter.openRangeStream(baseConfig, key, RANGE_START, RANGE_END))
+            .isInstanceOf(StorageException.class)
+            .satisfies(ex -> {
+                assertThat(((StorageException) ex).getErrorCode()).isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+                assertThat(ex.getMessage()).contains("Range");
+            });
+    }
+
+    /**
+     * 验证服务端返回 206 但响应体超出请求区间时安全截断至精确字节长度
+     *
+     * @throws IOException 读取流失败时抛出
+     */
+    @Test
+    void shouldTruncateRangeStreamToRequestedLengthWhenServerOvershoots206() throws IOException {
+        String key = "range/overshoot-206.txt";
+        byte[] data = "0123456789abcdefghijklmnopqrstuvwxyz".getBytes(StandardCharsets.UTF_8);
+        adapter.upload(baseConfig, key, new ByteArrayInputStream(data), data.length);
+
+        returnOversizedPartialBody.set(true);
+        try (InputStream slice = adapter.openRangeStream(baseConfig, key, RANGE_START, RANGE_END)) {
+            byte[] actual = slice.readAllBytes();
+            byte[] expected = Arrays.copyOfRange(data, (int) RANGE_START, (int) RANGE_END + 1);
+            assertThat(actual).hasSize(expected.length).isEqualTo(expected);
+        }
+    }
+
+    /**
+     * 验证上传请求使用 writeTimeoutMs 作为底层 Socket 超时而非 readTimeoutMs
+     *
+     * @throws IOException 读取上传内容失败时抛出
+     */
+    @Test
+    void shouldApplyWriteTimeoutToUploadRequests() throws IOException {
+        byte[] payload = "slow-upload-payload".getBytes(StandardCharsets.UTF_8);
+
+        StorageProperties longWriteProps = new StorageProperties();
+        longWriteProps.setConnectTimeoutMs(TEST_CONNECT_TIMEOUT_MS);
+        longWriteProps.setReadTimeoutMs(SHORT_TIMEOUT_MS);
+        longWriteProps.setWriteTimeoutMs(LONG_TIMEOUT_MS);
+        WebDavStorageAdapter longWriteAdapter = new WebDavStorageAdapter(longWriteProps);
+
+        putDelayMs.set(SLOW_PUT_DELAY_MS);
+        String slowKey = "slow-upload.txt";
+        longWriteAdapter.upload(baseConfig, slowKey, new ByteArrayInputStream(payload), payload.length);
+        try (InputStream in = adapter.openStream(baseConfig, slowKey)) {
+            assertThat(in.readAllBytes()).isEqualTo(payload);
+        }
+
+        StorageProperties shortWriteProps = new StorageProperties();
+        shortWriteProps.setConnectTimeoutMs(TEST_CONNECT_TIMEOUT_MS);
+        shortWriteProps.setReadTimeoutMs(LONG_TIMEOUT_MS);
+        shortWriteProps.setWriteTimeoutMs(SHORT_TIMEOUT_MS);
+        WebDavStorageAdapter shortWriteAdapter = new WebDavStorageAdapter(shortWriteProps);
+
+        assertThatThrownBy(() ->
+            shortWriteAdapter.upload(baseConfig, "timeout-upload.txt", new ByteArrayInputStream(payload), payload.length)
+        )
+            .isInstanceOf(StorageException.class)
+            .extracting(ex -> ((StorageException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+
+        StorageProperties recordedProps = new StorageProperties();
+        recordedProps.setReadTimeoutMs(RECORDED_READ_TIMEOUT_MS);
+        recordedProps.setWriteTimeoutMs(RECORDED_WRITE_TIMEOUT_MS);
+        List<Integer> recordedTimeouts = new CopyOnWriteArrayList<>();
+        Sardine stubClient = mock(Sardine.class);
+        when(stubClient.get(anyString())).thenReturn(new ByteArrayInputStream(payload));
+        when(stubClient.get(anyString(), anyMap())).thenReturn(new ByteArrayInputStream(payload));
+        when(stubClient.list(anyString(), org.mockito.ArgumentMatchers.anyInt())).thenReturn(List.of());
+        WebDavStorageAdapter recordingAdapter = new WebDavStorageAdapter(
+            recordedProps,
+            (cfg, uri, socketTimeoutMs) -> {
+                recordedTimeouts.add(socketTimeoutMs);
+                return stubClient;
+            }
+        );
+
+        recordingAdapter.upload(baseConfig, "recorded.txt", new ByteArrayInputStream(payload), payload.length);
+        recordingAdapter.probe(baseConfig);
+        try (InputStream full = recordingAdapter.openStream(baseConfig, "recorded.txt")) {
+            assertThat(full.readAllBytes()).isEqualTo(payload);
+        }
+        try (InputStream range = recordingAdapter.openRangeStream(baseConfig, "recorded.txt", 0L, 3L)) {
+            assertThat(range.readAllBytes()).hasSize(4);
+        }
+        recordingAdapter.delete(baseConfig, "recorded.txt");
+        recordingAdapter.listObjects(baseConfig, "");
+
+        assertThat(recordedTimeouts).containsExactly(
+            RECORDED_WRITE_TIMEOUT_MS,
+            RECORDED_READ_TIMEOUT_MS,
+            RECORDED_READ_TIMEOUT_MS,
+            RECORDED_READ_TIMEOUT_MS,
+            RECORDED_READ_TIMEOUT_MS,
+            RECORDED_READ_TIMEOUT_MS
+        );
     }
 
     /**
@@ -614,6 +772,15 @@ class WebDavStorageAdapterTest {
             return;
         }
         byte[] content = exchange.getRequestBody().readAllBytes();
+        long delayMs = putDelayMs.get();
+        if (delayMs > 0L) {
+            try {
+                Thread.sleep(delayMs);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
         String etag = content.length == 12 ? "\"etag-b\"" : "\"etag-" + content.length + "\"";
         files.put(decodedPath, new FakeDavFile(content, "text/plain", etag, Instant.now()));
         sendEmpty(exchange, HTTP_CREATED);
@@ -639,6 +806,11 @@ class WebDavStorageAdapterTest {
         String rangeHeader = exchange.getRequestHeaders().getFirst("Range");
         if (rangeHeader != null) {
             recordedRangeHeaders.add(rangeHeader);
+            if (ignoreRangeAndReturnFullBody.get()) {
+                exchange.sendResponseHeaders(HTTP_OK, file.content().length);
+                exchange.getResponseBody().write(file.content());
+                return;
+            }
             String spec = rangeHeader.replace("bytes=", "").trim();
             String[] parts = spec.split("-", -1);
             int start = Integer.parseInt(parts[0]);
@@ -647,9 +819,11 @@ class WebDavStorageAdapterTest {
                 sendEmpty(exchange, HTTP_RANGE_NOT_SATISFIABLE);
                 return;
             }
-            byte[] slice = Arrays.copyOfRange(file.content(), start, end + 1);
+            int sliceEndExclusive = returnOversizedPartialBody.get() ? file.content().length : end + 1;
+            byte[] slice = Arrays.copyOfRange(file.content(), start, sliceEndExclusive);
+            int contentRangeEnd = sliceEndExclusive - 1;
             exchange.getResponseHeaders().set("Content-Range",
-                "bytes " + start + "-" + end + "/" + file.content().length);
+                "bytes " + start + "-" + contentRangeEnd + "/" + file.content().length);
             exchange.sendResponseHeaders(HTTP_PARTIAL_CONTENT, slice.length);
             exchange.getResponseBody().write(slice);
             return;
