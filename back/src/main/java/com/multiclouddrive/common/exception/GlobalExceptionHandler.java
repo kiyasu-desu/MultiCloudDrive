@@ -2,9 +2,11 @@ package com.multiclouddrive.common.exception;
 
 import com.multiclouddrive.common.api.ApiResponse;
 import com.multiclouddrive.common.api.ErrorCode;
+import com.multiclouddrive.security.CredentialCryptoException;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
@@ -77,6 +79,22 @@ public class GlobalExceptionHandler {
         return ResponseEntity
                 .status(ErrorCode.NOT_FOUND.getHttpStatus())
                 .body(ApiResponse.fail(ErrorCode.NOT_FOUND, "请求的资源不存在"));
+    }
+
+    @ExceptionHandler(CredentialCryptoException.class)
+    public ResponseEntity<ApiResponse<Void>> handleCredentialCryptoException(CredentialCryptoException ex) {
+        log.error("凭证加解密异常: {}", ex.getMessage());
+        return ResponseEntity
+                .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
+                .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR, ex.getMessage()));
+    }
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ResponseEntity<ApiResponse<Void>> handleDataIntegrityViolation(DataIntegrityViolationException ex) {
+        log.warn("数据库完整性约束冲突: {}", ex.getClass().getSimpleName());
+        return ResponseEntity
+                .status(ErrorCode.CONFLICT.getHttpStatus())
+                .body(ApiResponse.fail(ErrorCode.CONFLICT, "数据存在唯一性或关联引用冲突，请检查后重试"));
     }
 
     @ExceptionHandler(Exception.class)
