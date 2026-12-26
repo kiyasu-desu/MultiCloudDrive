@@ -267,6 +267,27 @@ class S3StorageAdapterTest {
     }
 
     /**
+     * 验证 accessKey 或 secretKey 首尾空白变更时会重建缓存客户端，防止复用旧凭证客户端
+     *
+     * @throws Exception 模拟客户端调用失败时声明
+     */
+    @Test
+    void shouldRebuildCachedClientWhenCredentialWhitespaceChanges() throws Exception {
+        when(mockClient.bucketExists(any(BucketExistsArgs.class))).thenReturn(true);
+
+        adapter.probe(baseConfig);
+        assertThat(factoryCallCount.get()).isEqualTo(1);
+
+        StorageConfig spacedAccessKey = baseConfig.toBuilder().accessKey(" " + TEST_ACCESS_KEY + " ").build();
+        adapter.probe(spacedAccessKey);
+        assertThat(factoryCallCount.get()).isEqualTo(2);
+
+        StorageConfig spacedSecretKey = spacedAccessKey.toBuilder().secretKey(TEST_SECRET_KEY + " ").build();
+        adapter.probe(spacedSecretKey);
+        assertThat(factoryCallCount.get()).isEqualTo(3);
+    }
+
+    /**
      * 验证已知长度与未知长度流上传均正确拼接基准前缀与分片参数
      *
      * @throws Exception 捕获参数异常时声明

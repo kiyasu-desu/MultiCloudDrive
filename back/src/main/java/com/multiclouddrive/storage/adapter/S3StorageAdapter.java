@@ -133,6 +133,11 @@ public class S3StorageAdapter implements StorageAdapter {
     private static final String FINGERPRINT_DELIMITER = "|";
 
     /**
+     * 配置指纹字段长度前缀分隔符
+     */
+    private static final String FINGERPRINT_LENGTH_SEPARATOR = ":";
+
+    /**
      * 纳秒转毫秒换算因子
      */
     private static final long NANOS_PER_MILLISECOND = 1_000_000L;
@@ -523,11 +528,11 @@ public class S3StorageAdapter implements StorageAdapter {
     private String buildConfigFingerprint(StorageConfig config) {
         String raw = String.join(
             FINGERPRINT_DELIMITER,
-            safeString(config.getEndpoint()),
-            safeString(config.getRegion()),
-            safeString(config.getBucket()),
-            safeString(config.getAccessKey()),
-            safeString(config.getSecretKey()),
+            lengthPrefixed(safeString(config.getEndpoint())),
+            lengthPrefixed(safeString(config.getRegion())),
+            lengthPrefixed(safeString(config.getBucket())),
+            lengthPrefixed(rawString(config.getAccessKey())),
+            lengthPrefixed(rawString(config.getSecretKey())),
             String.valueOf(config.getPathStyleAccess())
         );
         try {
@@ -539,8 +544,34 @@ public class S3StorageAdapter implements StorageAdapter {
         }
     }
 
+    /**
+     * 对可空字符串执行去空白兜底，用于建连时已执行 trim 的配置项
+     *
+     * @param value 原始字符串
+     * @return 去首尾空白后的字符串；为空时返回空串
+     */
     private String safeString(String value) {
         return value == null ? "" : value.trim();
+    }
+
+    /**
+     * 对可空凭证字符串保留原始空白字符，避免与建连传参不一致
+     *
+     * @param value 原始凭证字符串
+     * @return 原样字符串；为空时返回空串
+     */
+    private String rawString(String value) {
+        return value == null ? "" : value;
+    }
+
+    /**
+     * 为指纹字段添加长度前缀，避免字段值包含分隔符时产生拼接歧义
+     *
+     * @param value 已规范化或原始字段值
+     * @return 形如 {@code <长度>:<内容>} 的无歧义编码
+     */
+    private String lengthPrefixed(String value) {
+        return value.length() + FINGERPRINT_LENGTH_SEPARATOR + value;
     }
 
     private long elapsedMillis(long startNanos) {
