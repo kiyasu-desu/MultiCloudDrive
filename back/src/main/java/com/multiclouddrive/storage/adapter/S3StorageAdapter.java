@@ -7,9 +7,11 @@ import com.multiclouddrive.storage.model.RemoteEntry;
 import com.multiclouddrive.storage.model.StorageConfig;
 import com.multiclouddrive.storage.model.StorageProbeResult;
 import com.multiclouddrive.storage.model.StorageType;
+import com.multiclouddrive.storage.support.BoundedInputStream;
 import com.multiclouddrive.storage.support.StoragePathUtils;
 import io.minio.BucketExistsArgs;
 import io.minio.GetObjectArgs;
+import io.minio.GetObjectResponse;
 import io.minio.ListObjectsArgs;
 import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
@@ -21,6 +23,7 @@ import io.minio.messages.ErrorResponse;
 import io.minio.messages.Item;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import okhttp3.Headers;
 import okhttp3.OkHttpClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -41,6 +44,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 基于 MinIO Java SDK 的 S3 兼容对象存储适配器实现
@@ -156,6 +161,37 @@ public class S3StorageAdapter implements StorageAdapter {
      * 带双引号包裹的 ETag 最小长度
      */
     private static final int MIN_QUOTED_ETAG_LENGTH = 2;
+
+    /**
+     * HTTP Content-Range 响应头名称
+     */
+    private static final String HEADER_CONTENT_RANGE = "Content-Range";
+
+    /**
+     * Content-Range 总长度未知通配符
+     */
+    private static final String CONTENT_RANGE_WILDCARD = "*";
+
+    /**
+     * Content-Range 正则起始偏移捕获组下标
+     */
+    private static final int CONTENT_RANGE_GROUP_START = 1;
+
+    /**
+     * Content-Range 正则结束偏移捕获组下标
+     */
+    private static final int CONTENT_RANGE_GROUP_END = 2;
+
+    /**
+     * Content-Range 正则总长度捕获组下标
+     */
+    private static final int CONTENT_RANGE_GROUP_TOTAL = 3;
+
+    /**
+     * 标准 HTTP 字节范围响应头格式（如 {@code bytes 0-99/500} 或 {@code bytes 0-99/*}）
+     */
+    private static final Pattern CONTENT_RANGE_PATTERN =
+        Pattern.compile("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", Pattern.CASE_INSENSITIVE);
 
     /**
      * 存储适配层基础配置属性
@@ -294,11 +330,13 @@ public class S3StorageAdapter implements StorageAdapter {
 
     @Override
     public InputStream openRangeStream(StorageConfig config, String key, long start, long end) {
-        StoragePathUtils.validateRange(start, end);
+        long maxBytes = StoragePathUtils.computeMaxRangeBytes(start, end);
         validateConfig(config);
         String fullObjectKey = StoragePathUtils.joinObjectKey(config.getBasePath(), key);
-        Long length = (end - start == Long.MAX_VALUE) ? null : (end - start + 1L);
+        Long length = (end - start == Long.MAX_VALUE) ? null : maxBytes;
 
+        GetObjectResponse response = null;
+        boolean handoff = false;
         try {
             MinioClient client = getClient(config);
             GetObjectArgs.Builder builder = GetObjectArgs.builder()
@@ -308,11 +346,19 @@ public class S3StorageAdapter implements StorageAdapter {
             if (length != null) {
                 builder.length(length);
             }
-            return client.getObject(builder.build());
+            response = client.getObject(builder.build());
+            validateContentRangeHeader(response.headers(), start);
+            InputStream bounded = new BoundedInputStream(response, maxBytes);
+            handoff = true;
+            return bounded;
         } catch (StorageException ex) {
             throw ex;
         } catch (Exception ex) {
             throw translateException("分片读取 S3 对象流失败", ex);
+        } finally {
+            if (!handoff) {
+                closeQuietly(response);
+            }
         }
     }
 
@@ -469,6 +515,58 @@ public class S3StorageAdapter implements StorageAdapter {
         boolean validScheme = HTTP_SCHEME.equals(scheme) || HTTPS_SCHEME.equals(scheme);
         if (!validScheme || uri.getHost() == null || uri.getHost().isBlank()) {
             throw StorageException.badRequest("S3 端点地址必须为合法的 HTTP 或 HTTPS URL");
+        }
+        if (uri.getRawUserInfo() != null) {
+            throw StorageException.badRequest("S3 端点地址不允许内嵌认证信息，请通过专用凭据字段配置");
+        }
+    }
+
+    /**
+     * 校验 S3 分片读取响应的 {@code Content-Range} 头，防止不兼容服务端忽略 Range 返回全量对象
+     *
+     * @param headers       上游响应头
+     * @param expectedStart 请求的起始字节偏移（含）
+     */
+    private void validateContentRangeHeader(Headers headers, long expectedStart) {
+        String contentRange = headers != null ? headers.get(HEADER_CONTENT_RANGE) : null;
+        if (contentRange == null || contentRange.isBlank()) {
+            throw StorageException.unavailable("S3 服务端不支持 Range 分片读取");
+        }
+        Matcher matcher = CONTENT_RANGE_PATTERN.matcher(contentRange.trim());
+        if (!matcher.matches()) {
+            throw StorageException.unavailable("S3 服务端返回的 Content-Range 格式非法");
+        }
+        try {
+            long respStart = Long.parseLong(matcher.group(CONTENT_RANGE_GROUP_START));
+            long respEnd = Long.parseLong(matcher.group(CONTENT_RANGE_GROUP_END));
+            if (respStart != expectedStart || respEnd < respStart) {
+                throw StorageException.unavailable("S3 服务端返回的 Range 区间与请求不匹配");
+            }
+            String totalToken = matcher.group(CONTENT_RANGE_GROUP_TOTAL);
+            if (!CONTENT_RANGE_WILDCARD.equals(totalToken)) {
+                long total = Long.parseLong(totalToken);
+                if (respEnd >= total) {
+                    throw StorageException.unavailable("S3 服务端返回的 Range 区间超出对象总长度");
+                }
+            }
+        } catch (NumberFormatException ex) {
+            throw StorageException.unavailable("S3 服务端返回的 Content-Range 数值非法", ex);
+        }
+    }
+
+    /**
+     * 静默关闭未移交调用方的响应输入流
+     *
+     * @param stream 待关闭输入流，为空时忽略
+     */
+    private void closeQuietly(InputStream stream) {
+        if (stream == null) {
+            return;
+        }
+        try {
+            stream.close();
+        } catch (IOException ex) {
+            log.debug("关闭未移交的 S3 响应流失败: {}", ex.getClass().getSimpleName());
         }
     }
 

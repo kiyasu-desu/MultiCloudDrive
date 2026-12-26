@@ -14,6 +14,7 @@ import com.multiclouddrive.storage.model.RemoteEntry;
 import com.multiclouddrive.storage.model.StorageConfig;
 import com.multiclouddrive.storage.model.StorageProbeResult;
 import com.multiclouddrive.storage.model.StorageType;
+import com.multiclouddrive.storage.support.BoundedInputStream;
 import com.multiclouddrive.storage.support.StoragePathUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.http.HttpEntity;
@@ -41,7 +42,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -139,11 +139,6 @@ public class WebDavStorageAdapter implements StorageAdapter {
      * HTTP 416 状态码
      */
     private static final int HTTP_RANGE_NOT_SATISFIABLE = 416;
-
-    /**
-     * 输入流读取结束标识
-     */
-    private static final int STREAM_EOF = -1;
 
     /**
      * ETag 首尾双引号字符
@@ -290,7 +285,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
         String normalizedKey = StoragePathUtils.normalizeRelativeKey(key);
         String fileUrl = buildResourceUrl(endpointUri, basePrefix, normalizedKey, false);
         String rangeHeader = RANGE_BYTES_PREFIX + start + RANGE_SEPARATOR + end;
-        long maxBytes = computeMaxRangeBytes(start, end);
+        long maxBytes = StoragePathUtils.computeMaxRangeBytes(start, end);
 
         Sardine sardine = null;
         try {
@@ -298,7 +293,7 @@ public class WebDavStorageAdapter implements StorageAdapter {
             InputStream stream = sardine instanceof RangeAwareSardineImpl rangeAware
                 ? rangeAware.getRange(fileUrl, rangeHeader)
                 : sardine.get(fileUrl, Map.of(HEADER_RANGE, rangeHeader));
-            return new ClosingSardineInputStream(new LimitedInputStream(stream, maxBytes), sardine);
+            return new ClosingSardineInputStream(new BoundedInputStream(stream, maxBytes), sardine);
         } catch (StorageException ex) {
             shutdownQuietly(sardine);
             throw ex;
@@ -524,18 +519,6 @@ public class WebDavStorageAdapter implements StorageAdapter {
     }
 
     /**
-     * 计算闭区间 {@code [start, end]} 的最大字节数，避免 {@code Long.MAX_VALUE} 边界溢出
-     *
-     * @param start 起始字节偏移（含）
-     * @param end   结束字节偏移（含）
-     * @return 最大允许读取字节数
-     */
-    private long computeMaxRangeBytes(long start, long end) {
-        long diff = end - start;
-        return diff == Long.MAX_VALUE ? Long.MAX_VALUE : diff + 1L;
-    }
-
-    /**
      * 构建默认 WebDAV 客户端
      * <br>
      * 上传路径传入 {@code writeTimeoutMs}，其余读/探活/列举/删除路径传入 {@code readTimeoutMs}。
@@ -595,6 +578,9 @@ public class WebDavStorageAdapter implements StorageAdapter {
         boolean validScheme = HTTP_SCHEME.equals(scheme) || HTTPS_SCHEME.equals(scheme);
         if (!validScheme || uri.getHost() == null || uri.getHost().isBlank()) {
             throw StorageException.badRequest("WebDAV 端点地址必须为合法的 HTTP 或 HTTPS URL");
+        }
+        if (uri.getRawUserInfo() != null) {
+            throw StorageException.badRequest("WebDAV 端点地址不允许内嵌认证信息，请通过专用凭据字段配置");
         }
         return uri;
     }
@@ -904,89 +890,6 @@ public class WebDavStorageAdapter implements StorageAdapter {
                     log.debug("关闭 WebDAV Range 响应连接失败: {}", ex.getClass().getSimpleName());
                 }
             }
-        }
-    }
-
-    /**
-     * 限制最大可读字节数的输入流包装器，用于防止服务端返回超出请求 Range 长度的字节
-     */
-    private static final class LimitedInputStream extends FilterInputStream {
-
-        /**
-         * 剩余允许读取的最大字节数
-         */
-        private long remaining;
-
-        /**
-         * 构造上界受限输入流
-         *
-         * @param delegate 底层输入流
-         * @param maxBytes 允许读取的最大字节数
-         */
-        private LimitedInputStream(InputStream delegate, long maxBytes) {
-            super(delegate);
-            this.remaining = Math.max(0L, maxBytes);
-        }
-
-        @Override
-        public int read() throws IOException {
-            if (remaining <= 0L) {
-                return STREAM_EOF;
-            }
-            int value = super.read();
-            if (value != STREAM_EOF) {
-                remaining--;
-            }
-            return value;
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            Objects.checkFromIndexSize(off, len, b.length);
-            if (len == 0) {
-                return 0;
-            }
-            if (remaining <= 0L) {
-                return STREAM_EOF;
-            }
-            int toRead = (int) Math.min(len, remaining);
-            int read = super.read(b, off, toRead);
-            if (read > 0) {
-                remaining -= read;
-            }
-            return read;
-        }
-
-        @Override
-        public long skip(long n) throws IOException {
-            if (n <= 0L || remaining <= 0L) {
-                return 0L;
-            }
-            long skipped = super.skip(Math.min(n, remaining));
-            if (skipped > 0L) {
-                remaining -= skipped;
-            }
-            return skipped;
-        }
-
-        @Override
-        public int available() throws IOException {
-            return (int) Math.min(super.available(), remaining);
-        }
-
-        @Override
-        public boolean markSupported() {
-            return false;
-        }
-
-        @Override
-        public synchronized void mark(int readlimit) {
-            // 不支持 mark/reset，避免重置后破坏 remaining 计数
-        }
-
-        @Override
-        public synchronized void reset() throws IOException {
-            throw new IOException("不支持 mark/reset 操作");
         }
     }
 

@@ -155,6 +155,20 @@ public final class StoragePathUtils {
     }
 
     /**
+     * 计算闭区间 {@code [start, end]} 的最大可读字节数，避免 {@code Long.MAX_VALUE} 边界溢出
+     *
+     * @param start 起始字节偏移（含）
+     * @param end   结束字节偏移（含）
+     * @return 最大可读字节数
+     * @throws StorageException 区间非法时抛出
+     */
+    public static long computeMaxRangeBytes(long start, long end) {
+        validateRange(start, end);
+        long diff = end - start;
+        return diff == Long.MAX_VALUE ? Long.MAX_VALUE : diff + 1L;
+    }
+
+    /**
      * 校验并计算闭区间 {@code [start, end]} 在给定文件大小下的实际可读字节数
      *
      * @param start    起始字节偏移（含）

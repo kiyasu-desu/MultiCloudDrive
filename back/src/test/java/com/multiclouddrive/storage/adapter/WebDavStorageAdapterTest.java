@@ -188,6 +188,26 @@ class WebDavStorageAdapterTest {
     private static final int RECORDED_WRITE_TIMEOUT_MS = 3_400;
 
     /**
+     * 探活降级阈值测试配置（毫秒）
+     */
+    private static final int PROBE_DEGRADED_THRESHOLD_MS = 150;
+
+    /**
+     * 模拟配额 PROPFIND 延迟（毫秒）
+     */
+    private static final long QUOTA_PROPFIND_DELAY_MS = 300L;
+
+    /**
+     * 配额延迟计入探活耗时后的最小预期值（毫秒）
+     */
+    private static final long MIN_EXPECTED_QUOTA_LATENCY_MS = 250L;
+
+    /**
+     * 识别配额 PROPFIND 请求体的关键字
+     */
+    private static final String QUOTA_REQUEST_MARKER = "quota-available-bytes";
+
+    /**
      * 本地嵌入式 WebDAV 测试服务端
      */
     private HttpServer server;
@@ -243,6 +263,11 @@ class WebDavStorageAdapterTest {
     private AtomicLong putDelayMs;
 
     /**
+     * 控制配额 PROPFIND 响应前模拟延迟（毫秒）
+     */
+    private AtomicLong quotaPropfindDelayMs;
+
+    /**
      * 默认 WebDAV 存储源配置
      */
     private StorageConfig baseConfig;
@@ -270,6 +295,7 @@ class WebDavStorageAdapterTest {
         ignoreRangeAndReturnFullBody = new AtomicBoolean(false);
         returnOversizedPartialBody = new AtomicBoolean(false);
         putDelayMs = new AtomicLong(0L);
+        quotaPropfindDelayMs = new AtomicLong(0L);
 
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext(DAV_ROOT, this::handleDavRequest);
@@ -535,6 +561,48 @@ class WebDavStorageAdapterTest {
     }
 
     /**
+     * 验证 WebDAV 端点包含内嵌认证信息时被拒绝且错误消息不泄露密码
+     */
+    @Test
+    void shouldRejectEndpointWithEmbeddedCredentials() {
+        StorageConfig embeddedConfig = baseConfig.toBuilder()
+            .endpoint("http://user:embed-dav-pass@127.0.0.1/dav")
+            .build();
+
+        StorageProbeResult probeResult = adapter.probe(embeddedConfig);
+        assertThat(probeResult.reachable()).isFalse();
+        assertThat(probeResult.status()).isEqualTo(HealthStatus.OFFLINE);
+        assertThat(probeResult.message()).doesNotContain("embed-dav-pass");
+
+        assertThatThrownBy(() -> adapter.openStream(embeddedConfig, "file.txt"))
+            .isInstanceOf(StorageException.class)
+            .satisfies(ex -> {
+                assertThat(((StorageException) ex).getErrorCode()).isEqualTo(ErrorCode.BAD_REQUEST);
+                assertThat(ex.getMessage()).doesNotContain("embed-dav-pass");
+            });
+    }
+
+    /**
+     * 验证 WebDAV 探活延迟包含配额查询耗时，超阈值时判定为 DEGRADED
+     */
+    @Test
+    void shouldIncludeQuotaLookupDurationInProbeLatency() {
+        StorageProperties properties = new StorageProperties();
+        properties.setDegradedLatencyThresholdMs(PROBE_DEGRADED_THRESHOLD_MS);
+        properties.setReadTimeoutMs(LONG_TIMEOUT_MS);
+        WebDavStorageAdapter slowQuotaAdapter = new WebDavStorageAdapter(properties);
+
+        // 预热 JAXB 与 HTTP 客户端初始化，避免冷启动耗时干扰延迟采样断言
+        assertThat(slowQuotaAdapter.probe(baseConfig).reachable()).isTrue();
+
+        quotaPropfindDelayMs.set(QUOTA_PROPFIND_DELAY_MS);
+        StorageProbeResult result = slowQuotaAdapter.probe(baseConfig);
+        assertThat(result.reachable()).isTrue();
+        assertThat(result.latencyMs()).isGreaterThanOrEqualTo(MIN_EXPECTED_QUOTA_LATENCY_MS);
+        assertThat(result.status()).isEqualTo(HealthStatus.DEGRADED);
+    }
+
+    /**
      * 验证服务端忽略 Range 并返回 200 OK 时拒绝返回全量流
      */
     @Test
@@ -681,6 +749,16 @@ class WebDavStorageAdapterTest {
      * @throws IOException 发送响应或写入响应体失败时抛出
      */
     private void handlePropfind(HttpExchange exchange, String decodedPath) throws IOException {
+        String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        long quotaDelay = quotaPropfindDelayMs.get();
+        if (quotaDelay > 0L && requestBody.contains(QUOTA_REQUEST_MARKER)) {
+            try {
+                Thread.sleep(quotaDelay);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
         String depth = exchange.getRequestHeaders().getFirst("Depth");
         recordedPropfindDepths.add(depth == null ? "" : depth);
 

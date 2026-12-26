@@ -28,12 +28,15 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -99,6 +102,21 @@ class S3StorageAdapterTest {
      * Range 测试预期长度
      */
     private static final long EXPECTED_RANGE_LENGTH = 100L;
+
+    /**
+     * HTTP Content-Range 响应头名称
+     */
+    private static final String HEADER_CONTENT_RANGE = "Content-Range";
+
+    /**
+     * 超发截断测试结束偏移
+     */
+    private static final long OVERSHOOT_RANGE_END = 109L;
+
+    /**
+     * 超发截断测试预期读取长度
+     */
+    private static final int EXPECTED_OVERSHOOT_TRUNCATED_LENGTH = 10;
 
     /**
      * HTTP 403 状态码
@@ -328,7 +346,9 @@ class S3StorageAdapterTest {
         when(mockClient.getObject(any(GetObjectArgs.class)))
             .thenReturn(new GetObjectResponse(Headers.of(), TEST_BUCKET, "us-east-1", "archive/docs/a.txt",
                 new ByteArrayInputStream(fullBytes)))
-            .thenReturn(new GetObjectResponse(Headers.of(), TEST_BUCKET, "us-east-1", "archive/docs/a.txt",
+            .thenReturn(new GetObjectResponse(
+                Headers.of(HEADER_CONTENT_RANGE, "bytes 100-199/500"),
+                TEST_BUCKET, "us-east-1", "archive/docs/a.txt",
                 new ByteArrayInputStream(sliceBytes)));
 
         try (InputStream full = adapter.openStream(baseConfig, "docs/a.txt")) {
@@ -361,6 +381,107 @@ class S3StorageAdapterTest {
             .isInstanceOf(StorageException.class)
             .extracting(ex -> ((StorageException) ex).getErrorCode())
             .isEqualTo(ErrorCode.BAD_REQUEST);
+    }
+
+    /**
+     * 验证 S3 端点包含内嵌认证信息时被拒绝且错误消息不泄露密码
+     */
+    @Test
+    void shouldRejectEndpointWithEmbeddedCredentials() {
+        StorageConfig embeddedConfig = baseConfig.toBuilder()
+            .endpoint("http://user:embed-s3-pass@localhost:9000")
+            .build();
+
+        StorageProbeResult probeResult = adapter.probe(embeddedConfig);
+        assertThat(probeResult.reachable()).isFalse();
+        assertThat(probeResult.status()).isEqualTo(HealthStatus.OFFLINE);
+        assertThat(probeResult.message()).doesNotContain("embed-s3-pass");
+
+        assertThatThrownBy(() -> adapter.openStream(embeddedConfig, "docs/a.txt"))
+            .isInstanceOf(StorageException.class)
+            .satisfies(ex -> {
+                assertThat(((StorageException) ex).getErrorCode()).isEqualTo(ErrorCode.BAD_REQUEST);
+                assertThat(ex.getMessage()).doesNotContain("embed-s3-pass");
+            });
+    }
+
+    /**
+     * 验证 S3 分片响应缺少 Content-Range 头时拒绝返回并关闭底层输入流
+     *
+     * @throws Exception 模拟客户端异常时声明
+     */
+    @Test
+    void shouldRejectRangeResponseMissingContentRangeAndCloseStream() throws Exception {
+        AtomicBoolean closed = new AtomicBoolean(false);
+        InputStream trackable = new FilterInputStream(
+            new ByteArrayInputStream("full-body-ignored-range".getBytes(StandardCharsets.UTF_8))
+        ) {
+            @Override
+            public void close() throws IOException {
+                closed.set(true);
+                super.close();
+            }
+        };
+        when(mockClient.getObject(any(GetObjectArgs.class)))
+            .thenReturn(new GetObjectResponse(Headers.of(), TEST_BUCKET, "us-east-1", "archive/docs/a.txt", trackable));
+
+        assertThatThrownBy(() -> adapter.openRangeStream(baseConfig, "docs/a.txt", RANGE_START, RANGE_END))
+            .isInstanceOf(StorageException.class)
+            .extracting(ex -> ((StorageException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+        assertThat(closed.get()).isTrue();
+    }
+
+    /**
+     * 验证 S3 分片响应 Content-Range 起始偏移与请求不一致时拒绝返回并关闭底层输入流
+     *
+     * @throws Exception 模拟客户端异常时声明
+     */
+    @Test
+    void shouldRejectRangeResponseWithMismatchedStartOffsetAndCloseStream() throws Exception {
+        AtomicBoolean closed = new AtomicBoolean(false);
+        InputStream trackable = new FilterInputStream(
+            new ByteArrayInputStream("wrong-range-offset".getBytes(StandardCharsets.UTF_8))
+        ) {
+            @Override
+            public void close() throws IOException {
+                closed.set(true);
+                super.close();
+            }
+        };
+        when(mockClient.getObject(any(GetObjectArgs.class)))
+            .thenReturn(new GetObjectResponse(
+                Headers.of(HEADER_CONTENT_RANGE, "bytes 0-99/500"),
+                TEST_BUCKET, "us-east-1", "archive/docs/a.txt", trackable
+            ));
+
+        assertThatThrownBy(() -> adapter.openRangeStream(baseConfig, "docs/a.txt", RANGE_START, RANGE_END))
+            .isInstanceOf(StorageException.class)
+            .extracting(ex -> ((StorageException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+        assertThat(closed.get()).isTrue();
+    }
+
+    /**
+     * 验证 S3 分片响应体超出请求区间长度时安全截断至精确字节数
+     *
+     * @throws Exception 模拟客户端或读取流异常时声明
+     */
+    @Test
+    void shouldTruncateS3RangeStreamWhenServerOvershootsRequestedLength() throws Exception {
+        byte[] oversizedPayload = "012345678901234567890123456789".getBytes(StandardCharsets.UTF_8);
+        when(mockClient.getObject(any(GetObjectArgs.class)))
+            .thenReturn(new GetObjectResponse(
+                Headers.of(HEADER_CONTENT_RANGE, "bytes 100-129/500"),
+                TEST_BUCKET, "us-east-1", "archive/docs/a.txt", new ByteArrayInputStream(oversizedPayload)
+            ));
+
+        try (InputStream slice = adapter.openRangeStream(baseConfig, "docs/a.txt", RANGE_START, OVERSHOOT_RANGE_END)) {
+            byte[] actual = slice.readAllBytes();
+            assertThat(actual)
+                .hasSize(EXPECTED_OVERSHOOT_TRUNCATED_LENGTH)
+                .isEqualTo(Arrays.copyOfRange(oversizedPayload, 0, EXPECTED_OVERSHOOT_TRUNCATED_LENGTH));
+        }
     }
 
     /**

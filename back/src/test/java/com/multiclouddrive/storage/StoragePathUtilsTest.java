@@ -193,4 +193,18 @@ class StoragePathUtilsTest {
 
         assertThat(channel.isOpen()).isFalse();
     }
+
+    /**
+     * 验证闭区间最大字节数计算正确处理常规区间与 Long.MAX_VALUE 边界防溢出
+     */
+    @Test
+    void shouldComputeMaxRangeBytesWithoutOverflow() {
+        assertThat(StoragePathUtils.computeMaxRangeBytes(0L, 0L)).isEqualTo(1L);
+        assertThat(StoragePathUtils.computeMaxRangeBytes(10L, 19L)).isEqualTo(10L);
+        assertThat(StoragePathUtils.computeMaxRangeBytes(0L, Long.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
+        assertThatThrownBy(() -> StoragePathUtils.computeMaxRangeBytes(10L, 5L))
+                .isInstanceOf(StorageException.class)
+                .extracting(ex -> ((StorageException) ex).getErrorCode())
+                .isEqualTo(ErrorCode.BAD_REQUEST);
+    }
 }

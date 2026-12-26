@@ -142,6 +142,37 @@ class StorageConfigCodecTest {
     }
 
     /**
+     * 验证 endpoint 中内嵌的 URI 认证信息在 maskedCopy 与 toString 中均被脱敏且不影响路径中的 @ 字符
+     */
+    @Test
+    void shouldRedactEmbeddedCredentialsInEndpointForMaskedCopyAndToString() {
+        StorageConfig embedded = StorageConfig.builder()
+                .sourceId(2L)
+                .sourceType(StorageType.WEBDAV)
+                .endpoint("https://dav-user:embed-secret@example.com:5244/dav/path")
+                .build();
+        StorageConfig maskedEmbedded = embedded.maskedCopy();
+        assertThat(maskedEmbedded.getEndpoint()).isEqualTo("https://******@example.com:5244/dav/path");
+        assertThat(embedded.toString())
+                .contains("https://******@example.com:5244/dav/path")
+                .doesNotContain("embed-secret")
+                .doesNotContain("dav-user");
+
+        StorageConfig nonStandard = embedded.toBuilder()
+                .endpoint("https://u:p@ss word@example.com/dav/@public")
+                .build();
+        assertThat(nonStandard.maskedCopy().getEndpoint()).isEqualTo("https://******@example.com/dav/@public");
+        assertThat(nonStandard.toString())
+                .contains("https://******@example.com/dav/@public")
+                .doesNotContain("p@ss word");
+
+        StorageConfig pathAtOnly = embedded.toBuilder()
+                .endpoint("https://example.com/dav/@me/file")
+                .build();
+        assertThat(pathAtOnly.maskedCopy().getEndpoint()).isEqualTo("https://example.com/dav/@me/file");
+    }
+
+    /**
      * 验证加密空配置、解密空白密文或非法 JSON 密文均抛出预期异常且不泄露原文
      */
     @Test

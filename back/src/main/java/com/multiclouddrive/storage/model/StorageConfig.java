@@ -39,6 +39,31 @@ public final class StorageConfig {
     private static final String ACCESS_KEY_MASK_MIDDLE = "****";
 
     /**
+     * URI 协议与权威段分隔符
+     */
+    private static final String SCHEME_AUTHORITY_SEPARATOR = "://";
+
+    /**
+     * URI 内嵌用户信息与主机分隔符
+     */
+    private static final char USER_INFO_SEPARATOR = '@';
+
+    /**
+     * URI 路径起始分隔符
+     */
+    private static final char PATH_SEPARATOR = '/';
+
+    /**
+     * URI 查询参数起始分隔符
+     */
+    private static final char QUERY_SEPARATOR = '?';
+
+    /**
+     * URI 片段起始分隔符
+     */
+    private static final char FRAGMENT_SEPARATOR = '#';
+
+    /**
      * 存储源数据库主键 ID，未落库预检时可为 {@code null}
      */
     private final Long sourceId;
@@ -105,6 +130,7 @@ public final class StorageConfig {
      */
     public StorageConfig maskedCopy() {
         return toBuilder()
+                .endpoint(maskEndpoint(endpoint))
                 .accessKey(maskAccessKey(accessKey))
                 .secretKey(secretKey != null ? MASKED_SECRET : null)
                 .password(password != null ? MASKED_SECRET : null)
@@ -123,7 +149,7 @@ public final class StorageConfig {
                 + ", sourceType=" + sourceType
                 + ", basePath='" + basePath + '\''
                 + ", quotaBytes=" + quotaBytes
-                + ", endpoint='" + endpoint + '\''
+                + ", endpoint='" + maskEndpoint(endpoint) + '\''
                 + ", region='" + region + '\''
                 + ", bucket='" + bucket + '\''
                 + ", accessKey='" + maskAccessKey(accessKey) + '\''
@@ -132,6 +158,39 @@ public final class StorageConfig {
                 + ", username='" + username + '\''
                 + ", password='" + (password != null ? MASKED_SECRET : null) + '\''
                 + '}';
+    }
+
+    /**
+     * 脱敏端点 URI 权威段中可能内嵌的认证信息（兼容包含空格或 {@code @} 的非标准密码）
+     *
+     * @param rawEndpoint 原始端点地址
+     * @return 脱敏后的端点地址
+     */
+    private static String maskEndpoint(String rawEndpoint) {
+        if (rawEndpoint == null || rawEndpoint.isBlank()) {
+            return rawEndpoint;
+        }
+        int schemeSep = rawEndpoint.indexOf(SCHEME_AUTHORITY_SEPARATOR);
+        if (schemeSep < 0) {
+            return rawEndpoint;
+        }
+        int authorityStart = schemeSep + SCHEME_AUTHORITY_SEPARATOR.length();
+        int authorityEnd = rawEndpoint.length();
+        for (int i = authorityStart; i < rawEndpoint.length(); i++) {
+            char ch = rawEndpoint.charAt(i);
+            if (ch == PATH_SEPARATOR || ch == QUERY_SEPARATOR || ch == FRAGMENT_SEPARATOR) {
+                authorityEnd = i;
+                break;
+            }
+        }
+        if (authorityEnd <= authorityStart) {
+            return rawEndpoint;
+        }
+        int atIndex = rawEndpoint.lastIndexOf(USER_INFO_SEPARATOR, authorityEnd - 1);
+        if (atIndex < authorityStart) {
+            return rawEndpoint;
+        }
+        return rawEndpoint.substring(0, authorityStart) + MASKED_SECRET + rawEndpoint.substring(atIndex);
     }
 
     private static String maskAccessKey(String rawAccessKey) {
