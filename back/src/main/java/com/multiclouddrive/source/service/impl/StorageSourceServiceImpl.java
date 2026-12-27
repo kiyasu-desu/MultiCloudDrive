@@ -335,6 +335,22 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         return decryptConfig(requireSource(id));
     }
 
+    @Override
+    public StorageConfig resolveValidatedConfig(StorageSourceSaveRequest request, Long existingSourceId) {
+        if (request == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "请求体不能为空");
+        }
+        validateWeightAndQuota(null, request.quotaBytes());
+        if (existingSourceId != null) {
+            StorageSource existing = requireSource(existingSourceId);
+            assertSourceTypeUnchanged(request.sourceType(), existing.getSourceType());
+            StorageConfig previous = decryptConfig(existing);
+            return buildAndValidateConfig(null, existing.getSourceType(), request, previous);
+        }
+        StorageType sourceType = StorageType.fromCode(request.sourceType());
+        return buildAndValidateConfig(null, sourceType, request, null);
+    }
+
     private StorageSource requireSource(Long id) {
         if (id == null || id < MIN_VALID_ID) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "存储源 ID 非法");
