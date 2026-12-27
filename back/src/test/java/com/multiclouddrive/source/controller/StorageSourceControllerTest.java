@@ -3,9 +3,12 @@ package com.multiclouddrive.source.controller;
 import com.multiclouddrive.common.exception.GlobalExceptionHandler;
 import com.multiclouddrive.security.CredentialCryptoException;
 import com.multiclouddrive.source.dto.StorageProbeResponse;
+import com.multiclouddrive.source.dto.StorageScanRequest;
+import com.multiclouddrive.source.dto.StorageScanResponse;
 import com.multiclouddrive.source.dto.StorageSourceResponse;
 import com.multiclouddrive.source.dto.StorageSourceSaveRequest;
 import com.multiclouddrive.source.service.StorageHealthService;
+import com.multiclouddrive.source.service.StorageScanService;
 import com.multiclouddrive.source.service.StorageSourceService;
 import com.multiclouddrive.storage.model.HealthStatus;
 import com.multiclouddrive.storage.model.StorageType;
@@ -26,6 +29,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -61,6 +65,12 @@ class StorageSourceControllerTest {
      */
     @MockitoBean
     private StorageHealthService storageHealthService;
+
+    /**
+     * 模拟的存量物理文件扫描纳管服务
+     */
+    @MockitoBean
+    private StorageScanService storageScanService;
 
     /**
      * 验证查询全部与单个存储源接口正常路由并返回脱敏字段
@@ -294,6 +304,67 @@ class StorageSourceControllerTest {
             .andExpect(jsonPath("$.code").value(400));
 
         verifyNoInteractions(storageHealthService);
+    }
+
+    /**
+     * 验证存量扫描接口支持空请求体与显式参数请求体并正确返回汇总报告
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldScanSourceWithOptionalOrExplicitRequestViaRestEndpoint() throws Exception {
+        StorageScanResponse report = new StorageScanResponse(
+            1L, 5, 3, 2, 1, 1, 0, 2048L, 12L, List.of("同名文件冲突已跳过: a.txt")
+        );
+        StorageScanRequest explicitReq = new StorageScanRequest(
+            "docs", 10L, StorageScanRequest.ConflictStrategy.SKIP
+        );
+        when(storageScanService.scanSource(eq(1L), isNull())).thenReturn(report);
+        when(storageScanService.scanSource(eq(1L), eq(explicitReq))).thenReturn(report);
+
+        mockMvc.perform(post("/api/v1/sources/1/scan"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.sourceId").value(1))
+            .andExpect(jsonPath("$.data.scannedTotal").value(5))
+            .andExpect(jsonPath("$.data.importedFiles").value(3))
+            .andExpect(jsonPath("$.data.createdDirectories").value(2))
+            .andExpect(jsonPath("$.data.skippedExisting").value(1))
+            .andExpect(jsonPath("$.data.skippedConflict").value(1))
+            .andExpect(jsonPath("$.data.failedCount").value(0))
+            .andExpect(jsonPath("$.data.importedBytes").value(2048))
+            .andExpect(jsonPath("$.data.warnings[0]").value("同名文件冲突已跳过: a.txt"));
+
+        mockMvc.perform(post("/api/v1/sources/1/scan")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"prefix\":\"docs\",\"targetParentId\":10,\"conflictStrategy\":\"SKIP\"}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200));
+
+        verify(storageScanService).scanSource(eq(1L), isNull());
+        verify(storageScanService).scanSource(eq(1L), eq(explicitReq));
+    }
+
+    /**
+     * 验证非法存量扫描请求参数与枚举值被拦截并返回 400
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRejectInvalidScanPayloadWith400() throws Exception {
+        mockMvc.perform(post("/api/v1/sources/1/scan")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"targetParentId\":-1}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(post("/api/v1/sources/1/scan")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"conflictStrategy\":\"INVALID\"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        verifyNoInteractions(storageScanService);
     }
 
     private StorageSourceResponse buildSampleResponse(HealthStatus status) {
