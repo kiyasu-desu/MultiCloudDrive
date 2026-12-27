@@ -7,10 +7,12 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.annotation.SchedulingConfigurer;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.scheduling.config.FixedDelayTask;
 import org.springframework.scheduling.config.ScheduledTaskRegistrar;
+
+import java.time.Duration;
 
 /**
  * 存储源周期性健康探活定时调度配置
@@ -50,29 +52,29 @@ public class StorageHealthSchedulingConfig implements SchedulingConfigurer {
      *
      * @return 定时任务调度器
      */
-    @Bean(destroyMethod = "shutdown")
+    @Bean
     public ThreadPoolTaskScheduler sourceProbeTaskScheduler() {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
         scheduler.setPoolSize(sourceProbeProperties.getPoolSize());
         scheduler.setThreadNamePrefix(SCHEDULER_THREAD_NAME_PREFIX);
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
         scheduler.setAwaitTerminationSeconds(AWAIT_TERMINATION_SECONDS);
-        scheduler.initialize();
         return scheduler;
     }
 
     @Override
     public void configureTasks(ScheduledTaskRegistrar taskRegistrar) {
         taskRegistrar.setTaskScheduler(sourceProbeTaskScheduler());
+        taskRegistrar.addFixedDelayTask(new FixedDelayTask(
+            this::scheduledProbeAll,
+            Duration.ofMillis(sourceProbeProperties.getIntervalMs()),
+            Duration.ofMillis(sourceProbeProperties.getInitialDelayMs())
+        ));
     }
 
     /**
      * 周期性巡检全部非停用状态的存储源
      */
-    @Scheduled(
-        fixedDelayString = "${mcd.source.probe.interval-ms:300000}",
-        initialDelayString = "${mcd.source.probe.initial-delay-ms:30000}"
-    )
     public void scheduledProbeAll() {
         try {
             int count = storageHealthService.probeAllEnabledSources();

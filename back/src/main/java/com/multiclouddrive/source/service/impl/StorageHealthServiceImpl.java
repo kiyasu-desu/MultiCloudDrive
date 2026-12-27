@@ -25,10 +25,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 
 /**
  * 存储源健康探活状态机、表单预检与定时巡检服务实现
@@ -74,9 +75,14 @@ public class StorageHealthServiceImpl implements StorageHealthService {
     private static final int SINGLE_FAILURE_THRESHOLD = 1;
 
     /**
-     * 当前正在执行定时巡检的存储源 ID 集合，防止同源任务重入叠加
+     * 单次在途探活引用计数增量
      */
-    private final Set<Long> activeScheduledProbes = ConcurrentHashMap.newKeySet();
+    private static final int SINGLE_IN_FLIGHT_COUNT = 1;
+
+    /**
+     * 当前正在执行的同源探活引用计数（手动与定时共享），避免定时巡检与在途探活重复探测同一存储源
+     */
+    private final ConcurrentMap<Long, Integer> inFlightProbes = new ConcurrentHashMap<>();
 
     /**
      * 存储源表 Mapper
@@ -121,23 +127,30 @@ public class StorageHealthServiceImpl implements StorageHealthService {
         HealthStatus probeStatus = normalizeProbeStatus(result);
         boolean reachable = probeStatus != HealthStatus.OFFLINE;
         long latencyMs = normalizeLatency(result.latencyMs());
+        Long totalBytes = normalizeOptionalBytes(result.totalBytes(), reachable);
+        Long usedBytes = normalizeOptionalBytes(result.usedBytes(), reachable);
         return new StorageProbeResponse(
             existingSourceId,
             reachable,
             probeStatus,
             probeStatus,
             latencyMs,
-            result.totalBytes(),
-            result.usedBytes(),
+            totalBytes,
+            usedBytes,
             result.message(),
-            Instant.now()
+            nowMicros()
         );
     }
 
     @Override
     public StorageProbeResponse probeSource(Long sourceId) {
         validateSourceId(sourceId);
-        return executeSavedSourceProbe(sourceId, true);
+        enterManualProbe(sourceId);
+        try {
+            return executeSavedSourceProbe(sourceId, true);
+        } finally {
+            releaseInFlightProbe(sourceId);
+        }
     }
 
     @Override
@@ -149,8 +162,12 @@ public class StorageHealthServiceImpl implements StorageHealthService {
         );
         int probedCount = 0;
         for (StorageSource source : sources) {
+            if (Thread.currentThread().isInterrupted()) {
+                log.info("定时存储源健康巡检检测到线程中断，提前终止本轮巡检");
+                break;
+            }
             Long sourceId = source.getId();
-            if (sourceId == null || !activeScheduledProbes.add(sourceId)) {
+            if (sourceId == null || !tryEnterScheduledProbe(sourceId)) {
                 continue;
             }
             try {
@@ -161,7 +178,7 @@ public class StorageHealthServiceImpl implements StorageHealthService {
             } catch (RuntimeException ex) {
                 log.warn("定时探活存储源失败: sourceId={}, errorType={}", sourceId, ex.getClass().getSimpleName());
             } finally {
-                activeScheduledProbes.remove(sourceId);
+                releaseInFlightProbe(sourceId);
             }
         }
         return probedCount;
@@ -184,26 +201,31 @@ public class StorageHealthServiceImpl implements StorageHealthService {
         if (snapshot == null) {
             return null;
         }
-        String snapshotEncryptedConfig = snapshot.getEncryptedConfig();
-        String snapshotBasePath = snapshot.getBasePath();
+        Instant probeStartedAt = nowMicros();
+        ProbeSnapshot probeSnapshot = new ProbeSnapshot(
+            sourceId,
+            snapshot.getEncryptedConfig(),
+            snapshot.getBasePath(),
+            snapshot.getHealthStatus(),
+            snapshot.getLastProbedAt(),
+            snapshot.getUpdatedAt(),
+            probeStartedAt
+        );
         StorageConfig config = storageConfigCodec.decryptConfig(
             snapshot.getId(),
             snapshot.getSourceType(),
-            snapshotBasePath,
-            snapshotEncryptedConfig
+            probeSnapshot.basePath(),
+            probeSnapshot.encryptedConfig()
         );
         StorageAdapter adapter = storageAdapterFactory.getAdapter(snapshot.getSourceType());
         StorageProbeResult result = executeProbeSafely(adapter, config);
-        Instant probedAt = Instant.now();
+        if (!manual && Thread.currentThread().isInterrupted()) {
+            log.info("定时探活期间检测到线程中断，放弃落库: sourceId={}", sourceId);
+            return null;
+        }
+        Instant probedAt = nowMicros();
         return transactionTemplate.execute(
-            status -> persistProbeResult(
-                sourceId,
-                snapshotEncryptedConfig,
-                snapshotBasePath,
-                result,
-                probedAt,
-                manual
-            )
+            status -> persistProbeResult(probeSnapshot, result, probedAt, manual)
         );
     }
 
@@ -225,24 +247,31 @@ public class StorageHealthServiceImpl implements StorageHealthService {
     }
 
     private StorageProbeResponse persistProbeResult(
-        Long sourceId,
-        String snapshotEncryptedConfig,
-        String snapshotBasePath,
+        ProbeSnapshot snapshot,
         StorageProbeResult result,
         Instant probedAt,
         boolean manual
     ) {
-        StorageSource current = storageSourceMapper.selectById(sourceId);
+        Long sourceId = snapshot.sourceId();
+        StorageSource current = storageSourceMapper.selectByIdForUpdate(sourceId);
         if (current == null) {
             return handleMissingOrChanged(manual, ErrorCode.NOT_FOUND, "存储源不存在");
         }
         if (current.getHealthStatus() == HealthStatus.DISABLED) {
             return handleMissingOrChanged(manual, ErrorCode.CONFLICT, "探活期间存储源已停用");
         }
-        boolean configChanged = !Objects.equals(current.getEncryptedConfig(), snapshotEncryptedConfig)
-            || !Objects.equals(current.getBasePath(), snapshotBasePath);
+        boolean configChanged = !Objects.equals(current.getEncryptedConfig(), snapshot.encryptedConfig())
+            || !Objects.equals(current.getBasePath(), snapshot.basePath());
         if (configChanged) {
             return handleMissingOrChanged(manual, ErrorCode.CONFLICT, "探活期间存储源配置已变更，请重新探活");
+        }
+        boolean stateOrLifecycleChanged = current.getHealthStatus() != snapshot.healthStatus()
+            || !Objects.equals(current.getLastProbedAt(), snapshot.lastProbedAt())
+            || !Objects.equals(current.getUpdatedAt(), snapshot.updatedAt());
+        boolean staleProbeTimestamp = current.getLastProbedAt() != null
+            && (probedAt.isBefore(current.getLastProbedAt()) || current.getLastProbedAt().isAfter(snapshot.probeStartedAt()));
+        if (stateOrLifecycleChanged || staleProbeTimestamp) {
+            return handleMissingOrChanged(manual, ErrorCode.CONFLICT, "探活期间存储源状态已变更，请重新探活");
         }
 
         HealthStatus probeStatus = normalizeProbeStatus(result);
@@ -256,8 +285,8 @@ public class StorageHealthServiceImpl implements StorageHealthService {
         LambdaUpdateWrapper<StorageSource> updateWrapper = new LambdaUpdateWrapper<StorageSource>()
             .eq(StorageSource::getId, sourceId)
             .ne(StorageSource::getHealthStatus, HealthStatus.DISABLED)
-            .eq(StorageSource::getEncryptedConfig, snapshotEncryptedConfig)
-            .eq(StorageSource::getBasePath, snapshotBasePath)
+            .eq(StorageSource::getEncryptedConfig, snapshot.encryptedConfig())
+            .eq(StorageSource::getBasePath, snapshot.basePath())
             .set(StorageSource::getHealthStatus, nextStatus)
             .set(StorageSource::getLastLatencyMs, clampedLatencyMs)
             .set(StorageSource::getLastProbedAt, probedAt)
@@ -386,6 +415,32 @@ public class StorageHealthServiceImpl implements StorageHealthService {
         return rawLatencyMs == null ? ZERO_LATENCY_MS : Math.max(ZERO_LATENCY_MS, rawLatencyMs);
     }
 
+    private Long normalizeOptionalBytes(Long rawBytes, boolean reachable) {
+        if (!reachable || rawBytes == null) {
+            return null;
+        }
+        return Math.max(ZERO_BYTES, rawBytes);
+    }
+
+    private Instant nowMicros() {
+        return Instant.now().truncatedTo(ChronoUnit.MICROS);
+    }
+
+    private void enterManualProbe(Long sourceId) {
+        inFlightProbes.merge(sourceId, SINGLE_IN_FLIGHT_COUNT, Integer::sum);
+    }
+
+    private boolean tryEnterScheduledProbe(Long sourceId) {
+        return inFlightProbes.putIfAbsent(sourceId, SINGLE_IN_FLIGHT_COUNT) == null;
+    }
+
+    private void releaseInFlightProbe(Long sourceId) {
+        inFlightProbes.computeIfPresent(
+            sourceId,
+            (key, count) -> count <= SINGLE_IN_FLIGHT_COUNT ? null : count - SINGLE_IN_FLIGHT_COUNT
+        );
+    }
+
     private long elapsedMillis(long startNanos) {
         return Math.max(ZERO_LATENCY_MS, (System.nanoTime() - startNanos) / NANOS_PER_MILLISECOND);
     }
@@ -403,5 +458,27 @@ public class StorageHealthServiceImpl implements StorageHealthService {
         if (sourceId == null || sourceId < MIN_VALID_ID) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "存储源 ID 非法");
         }
+    }
+
+    /**
+     * 探活开始前采集的存储源快照，用于锁行后校验并发配置/状态变更与停用再启用 ABA
+     *
+     * @param sourceId        存储源主键 ID
+     * @param encryptedConfig 快照密文配置
+     * @param basePath        快照基准路径
+     * @param healthStatus    快照健康状态
+     * @param lastProbedAt    快照最近探活时间
+     * @param updatedAt       快照最近更新时间
+     * @param probeStartedAt  本次探活发起时间（微秒精度）
+     */
+    private record ProbeSnapshot(
+        Long sourceId,
+        String encryptedConfig,
+        String basePath,
+        HealthStatus healthStatus,
+        Instant lastProbedAt,
+        Instant updatedAt,
+        Instant probeStartedAt
+    ) {
     }
 }
