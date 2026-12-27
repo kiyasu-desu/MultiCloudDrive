@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.multiclouddrive.common.api.ErrorCode;
 import com.multiclouddrive.common.exception.BusinessException;
+import com.multiclouddrive.common.exception.SqlStateUtils;
 import com.multiclouddrive.source.dto.StorageSourceResponse;
 import com.multiclouddrive.source.dto.StorageSourceSaveRequest;
 import com.multiclouddrive.source.entity.StorageSource;
@@ -20,11 +21,14 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.net.URI;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -61,6 +65,30 @@ public class StorageSourceServiceImpl implements StorageSourceService {
      * 零字节容量常量
      */
     private static final long ZERO_BYTES = 0L;
+    /**
+     * 零记录计数常量
+     */
+    private static final long ZERO_COUNT = 0L;
+    /**
+     * 合法主键 ID 最小值
+     */
+    private static final long MIN_VALID_ID = 1L;
+    /**
+     * 未影响任何数据库行的返回值
+     */
+    private static final int ZERO_AFFECTED_ROWS = 0;
+    /**
+     * 合法 TCP 端口最小值
+     */
+    private static final int MIN_PORT = 1;
+    /**
+     * 合法 TCP 端口最大值
+     */
+    private static final int MAX_PORT = 65535;
+    /**
+     * URI 未显式指定端口时的返回值
+     */
+    private static final int UNSPECIFIED_PORT = -1;
     /**
      * NUL 空字符
      */
@@ -118,13 +146,16 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         assertNameUnique(name, null);
 
         StorageConfig config = buildAndValidateConfig(null, sourceType, request, null);
+        long initialTotalBytes = sourceType != StorageType.LOCAL
+            ? defaultZeroBytes(config.getQuotaBytes())
+            : ZERO_BYTES;
         Instant now = Instant.now();
         StorageSource entity = new StorageSource();
         entity.setName(name);
         entity.setSourceType(sourceType);
         entity.setBasePath(config.getBasePath());
         entity.setEncryptedConfig(storageConfigCodec.encryptConfig(config));
-        entity.setTotalBytes(config.getQuotaBytes() != null ? config.getQuotaBytes() : ZERO_BYTES);
+        entity.setTotalBytes(initialTotalBytes);
         entity.setUsedBytes(ZERO_BYTES);
         entity.setPriorityWeight(request.priorityWeight() != null ? request.priorityWeight() : DEFAULT_PRIORITY_WEIGHT);
         entity.setHealthStatus(HealthStatus.UNVERIFIED);
@@ -133,7 +164,7 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         try {
             storageSourceMapper.insert(entity);
         } catch (DataIntegrityViolationException ex) {
-            throw new BusinessException(ErrorCode.CONFLICT, "存储源名称已存在或数据冲突");
+            handleNameConflictOrRethrow(ex, "新增", name);
         }
         log.info("新增存储源成功: id={}, type={}", entity.getId(), entity.getSourceType());
         return toMaskedResponse(entity, config);
@@ -146,8 +177,8 @@ public class StorageSourceServiceImpl implements StorageSourceService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请求体不能为空");
         }
         StorageSource existing = requireSource(id);
-        if (request.sourceType() != null && !request.sourceType().isBlank()
-            && StorageType.fromCode(request.sourceType()) != existing.getSourceType()) {
+        boolean hasSourceType = request.sourceType() != null && !request.sourceType().isBlank();
+        if (hasSourceType && StorageType.fromCode(request.sourceType()) != existing.getSourceType()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持直接修改存储源类型，请新建存储源");
         }
         String name = normalizeAndValidateName(request.name());
@@ -156,33 +187,50 @@ public class StorageSourceServiceImpl implements StorageSourceService {
 
         StorageConfig previous = decryptConfig(existing);
         StorageConfig updated = buildAndValidateConfig(id, existing.getSourceType(), request, previous);
+        if (hasLocationChanged(existing.getSourceType(), existing.getBasePath(), previous, updated)
+            && storageSourceMapper.countFileObjects(id) > ZERO_COUNT) {
+            throw new BusinessException(
+                ErrorCode.CONFLICT,
+                "该存储源下仍存在已纳管文件，不支持修改基准路径、存储桶或 WebDAV 挂载路径"
+            );
+        }
+
         boolean connectionChanged = hasConnectionChanged(existing.getBasePath(), previous, updated);
-        boolean resetHealth = connectionChanged && existing.getHealthStatus() != HealthStatus.DISABLED;
+        boolean resetHealthStatus = connectionChanged && existing.getHealthStatus() != HealthStatus.DISABLED;
         String encryptedConfig = storageConfigCodec.encryptConfig(updated);
-        Long totalBytes = resolveUpdatedTotalBytes(existing, previous, updated);
+        Long totalBytes = resolveUpdatedTotalBytes(existing, previous, updated, connectionChanged);
         int weight = request.priorityWeight() != null ? request.priorityWeight() : existing.getPriorityWeight();
-        HealthStatus status = resetHealth ? HealthStatus.UNVERIFIED : existing.getHealthStatus();
-        Integer latency = resetHealth ? null : existing.getLastLatencyMs();
-        Instant probedAt = resetHealth ? null : existing.getLastProbedAt();
+        HealthStatus status = resetHealthStatus ? HealthStatus.UNVERIFIED : existing.getHealthStatus();
+        Integer latency = connectionChanged ? null : existing.getLastLatencyMs();
+        Instant probedAt = connectionChanged ? null : existing.getLastProbedAt();
         Instant now = Instant.now();
 
+        LambdaUpdateWrapper<StorageSource> wrapper = new LambdaUpdateWrapper<StorageSource>()
+            .eq(StorageSource::getId, id)
+            .set(StorageSource::getName, name)
+            .set(StorageSource::getBasePath, updated.getBasePath())
+            .set(StorageSource::getEncryptedConfig, encryptedConfig)
+            .set(StorageSource::getTotalBytes, totalBytes)
+            .set(StorageSource::getPriorityWeight, weight)
+            .set(StorageSource::getUpdatedAt, now);
+        if (resetHealthStatus) {
+            wrapper.set(StorageSource::getHealthStatus, HealthStatus.UNVERIFIED);
+        }
+        if (connectionChanged) {
+            wrapper.set(StorageSource::getLastLatencyMs, null)
+                .set(StorageSource::getLastProbedAt, null);
+        }
+
         try {
-            storageSourceMapper.update(null, new LambdaUpdateWrapper<StorageSource>()
-                .eq(StorageSource::getId, id)
-                .set(StorageSource::getName, name)
-                .set(StorageSource::getBasePath, updated.getBasePath())
-                .set(StorageSource::getEncryptedConfig, encryptedConfig)
-                .set(StorageSource::getTotalBytes, totalBytes)
-                .set(StorageSource::getPriorityWeight, weight)
-                .set(StorageSource::getHealthStatus, status)
-                .set(StorageSource::getLastLatencyMs, latency)
-                .set(StorageSource::getLastProbedAt, probedAt)
-                .set(StorageSource::getUpdatedAt, now));
+            int affected = storageSourceMapper.update(null, wrapper);
+            if (affected == ZERO_AFFECTED_ROWS) {
+                throw new BusinessException(ErrorCode.NOT_FOUND, "存储源不存在");
+            }
         } catch (DataIntegrityViolationException ex) {
-            throw new BusinessException(ErrorCode.CONFLICT, "存储源名称已存在或数据冲突");
+            handleNameConflictOrRethrow(ex, "更新", name);
         }
         if (connectionChanged && existing.getSourceType() == StorageType.S3) {
-            s3StorageAdapter.evictClient(id);
+            evictS3ClientAfterCommit(id);
         }
         existing.setName(name);
         existing.setBasePath(updated.getBasePath());
@@ -206,14 +254,17 @@ public class StorageSourceServiceImpl implements StorageSourceService {
             : (existing.getHealthStatus() == HealthStatus.DISABLED ? HealthStatus.UNVERIFIED : existing.getHealthStatus());
         if (targetStatus != existing.getHealthStatus()) {
             Instant now = Instant.now();
-            storageSourceMapper.update(null, new LambdaUpdateWrapper<StorageSource>()
+            int affected = storageSourceMapper.update(null, new LambdaUpdateWrapper<StorageSource>()
                 .eq(StorageSource::getId, id)
                 .set(StorageSource::getHealthStatus, targetStatus)
                 .set(StorageSource::getUpdatedAt, now));
+            if (affected == ZERO_AFFECTED_ROWS) {
+                throw new BusinessException(ErrorCode.NOT_FOUND, "存储源不存在");
+            }
             existing.setHealthStatus(targetStatus);
             existing.setUpdatedAt(now);
             if (!enabled && existing.getSourceType() == StorageType.S3) {
-                s3StorageAdapter.evictClient(id);
+                evictS3ClientAfterCommit(id);
             }
             log.info("切换存储源启停状态: id={}, status={}", id, targetStatus);
         }
@@ -224,16 +275,23 @@ public class StorageSourceServiceImpl implements StorageSourceService {
     @Transactional(rollbackFor = Exception.class)
     public void deleteSource(Long id) {
         StorageSource existing = requireSource(id);
-        if (storageSourceMapper.countFileObjects(id) > ZERO_BYTES) {
+        if (storageSourceMapper.countFileObjects(id) > ZERO_COUNT) {
             throw new BusinessException(ErrorCode.CONFLICT, "该存储源下仍存在已纳管文件，请先清理后再删除");
         }
         try {
-            storageSourceMapper.deleteById(id);
+            int affected = storageSourceMapper.deleteById(id);
+            if (affected == ZERO_AFFECTED_ROWS) {
+                throw new BusinessException(ErrorCode.NOT_FOUND, "存储源不存在");
+            }
         } catch (DataIntegrityViolationException ex) {
-            throw new BusinessException(ErrorCode.CONFLICT, "该存储源下仍存在关联文件，无法删除");
+            if (SqlStateUtils.isForeignKeyViolation(ex)) {
+                log.warn("存储源存在并发关联文件，拒绝删除: id={}", id);
+                throw new BusinessException(ErrorCode.CONFLICT, "该存储源下仍存在关联文件，无法删除");
+            }
+            throw ex;
         }
         if (existing.getSourceType() == StorageType.S3) {
-            s3StorageAdapter.evictClient(id);
+            evictS3ClientAfterCommit(id);
         }
         log.info("删除存储源成功: id={}, type={}", id, existing.getSourceType());
     }
@@ -244,7 +302,7 @@ public class StorageSourceServiceImpl implements StorageSourceService {
     }
 
     private StorageSource requireSource(Long id) {
-        if (id == null || id <= ZERO_BYTES) {
+        if (id == null || id < MIN_VALID_ID) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "存储源 ID 非法");
         }
         StorageSource source = storageSourceMapper.selectById(id);
@@ -288,14 +346,14 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         if (excludeId != null) {
             query.ne(StorageSource::getId, excludeId);
         }
-        if (storageSourceMapper.selectCount(query) > ZERO_BYTES) {
+        if (storageSourceMapper.selectCount(query) > ZERO_COUNT) {
             throw new BusinessException(ErrorCode.CONFLICT, "存储源名称已存在");
         }
     }
 
     private StorageConfig buildAndValidateConfig(
         Long sourceId, StorageType sourceType, StorageSourceSaveRequest req, StorageConfig previous) {
-        Long quotaBytes = req.quotaBytes() != null ? req.quotaBytes() : (previous != null ? previous.getQuotaBytes() : null);
+        Long quotaBytes = req.quotaBytes();
         return switch (sourceType) {
             case LOCAL -> buildLocalConfig(sourceId, req.basePath(), quotaBytes);
             case S3 -> buildS3Config(sourceId, req, previous, quotaBytes);
@@ -311,6 +369,16 @@ public class StorageSourceServiceImpl implements StorageSourceService {
     }
 
     private String normalizeAndValidateLocalPath(String rawBasePath) {
+        Path rawPath = parseLocalPath(rawBasePath);
+        if (rawPath.normalize().toString().isBlank()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "本地存储源基准目录不能归一化为空路径，请填写具体目录路径");
+        }
+        String normalizedPath = rawPath.toAbsolutePath().normalize().toString();
+        assertBasePathLength(normalizedPath);
+        return normalizedPath;
+    }
+
+    private Path parseLocalPath(String rawBasePath) {
         if (rawBasePath == null || rawBasePath.isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "本地存储源基准目录不能为空");
         }
@@ -321,23 +389,25 @@ public class StorageSourceServiceImpl implements StorageSourceService {
                 throw new BusinessException(ErrorCode.BAD_REQUEST, "本地存储源基准目录包含非法控制字符");
             }
         }
-        String normalizedPath;
         try {
-            normalizedPath = Path.of(trimmed).normalize().toString();
+            return Path.of(trimmed);
         } catch (InvalidPathException ex) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "本地存储源基准目录路径格式非法");
         }
-        assertBasePathLength(normalizedPath);
-        return normalizedPath;
     }
 
     private StorageConfig buildS3Config(
         Long sourceId, StorageSourceSaveRequest req, StorageConfig previous, Long quotaBytes) {
-        String endpoint = validateHttpEndpoint(req.endpoint(), "S3");
+        String endpoint = validateHttpEndpoint(req.endpoint(), "S3", false);
         if (req.bucket() == null || req.bucket().isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "S3 存储桶名称不能为空");
         }
         String accessKey = resolveCredential(req.accessKey(), previous != null ? previous.getAccessKey() : null, "S3 AccessKey 不能为空");
+        boolean accessKeyChanged = previous != null && !Objects.equals(accessKey, previous.getAccessKey());
+        boolean secretKeyMissing = req.secretKey() == null || req.secretKey().isBlank();
+        if (accessKeyChanged && secretKeyMissing) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "更换 S3 AccessKey 时请同时提供对应的 SecretKey");
+        }
         String secretKey = resolveCredential(req.secretKey(), previous != null ? previous.getSecretKey() : null, "S3 SecretKey 不能为空");
         Boolean pathStyle = req.pathStyleAccess() != null
             ? req.pathStyleAccess()
@@ -351,7 +421,7 @@ public class StorageSourceServiceImpl implements StorageSourceService {
 
     private StorageConfig buildWebDavConfig(
         Long sourceId, StorageSourceSaveRequest req, StorageConfig previous, Long quotaBytes) {
-        String endpoint = validateHttpEndpoint(req.endpoint(), "WebDAV");
+        String endpoint = validateHttpEndpoint(req.endpoint(), "WebDAV", true);
         String username = trimToNull(req.username());
         String password = resolveWebDavPassword(username, req.password(), previous);
         return StorageConfig.builder()
@@ -373,10 +443,13 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         if (Objects.equals(username, previous.getUsername())) {
             return previous.getPassword();
         }
+        if (previous.getUsername() == null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "启用 WebDAV 认证用户名时请同时提供对应密码");
+        }
         throw new BusinessException(ErrorCode.BAD_REQUEST, "更换 WebDAV 用户名时请同时提供对应密码");
     }
 
-    private String validateHttpEndpoint(String rawEndpoint, String label) {
+    private String validateHttpEndpoint(String rawEndpoint, String label, boolean allowPath) {
         if (rawEndpoint == null || rawEndpoint.isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, label + " 端点地址不能为空");
         }
@@ -387,6 +460,24 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         } catch (IllegalArgumentException ex) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, label + " 端点地址格式非法");
         }
+        boolean invalidPort = isInvalidPort(label, uri);
+        if (invalidPort) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, label + " 端点端口必须在 1 到 65535 之间");
+        }
+        if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, label + " 端点地址不允许包含查询参数或锚点");
+        }
+        if (!allowPath) {
+            String rawPath = uri.getRawPath();
+            boolean hasSubPath = rawPath != null && !rawPath.isEmpty() && !ROOT_PATH.equals(rawPath);
+            if (hasSubPath) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, "S3 端点地址不能包含子路径，对象前缀请配置在 basePath 中");
+            }
+        }
+        return trimmed;
+    }
+
+    private static boolean isInvalidPort(String label, URI uri) {
         String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
         boolean validScheme = HTTP_SCHEME.equals(scheme) || HTTPS_SCHEME.equals(scheme);
         boolean validHost = uri.getHost() != null && !uri.getHost().isBlank();
@@ -396,7 +487,8 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         if (uri.getRawUserInfo() != null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, label + " 端点地址不允许内嵌认证信息，请通过专用凭据字段配置");
         }
-        return trimmed;
+        int port = uri.getPort();
+        return port != UNSPECIFIED_PORT && (port < MIN_PORT || port > MAX_PORT);
     }
 
     private String normalizeRemoteBasePath(String rawBasePath) {
@@ -426,6 +518,38 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         return (value == null || value.isBlank()) ? null : value.trim();
     }
 
+    private boolean hasLocationChanged(
+        StorageType sourceType, String prevBasePath, StorageConfig prev, StorageConfig updated) {
+        if (!Objects.equals(prevBasePath, updated.getBasePath())) {
+            return true;
+        }
+        if (sourceType == StorageType.S3 && !Objects.equals(prev.getBucket(), updated.getBucket())) {
+            return true;
+        }
+        return sourceType == StorageType.WEBDAV
+            && !Objects.equals(
+            extractNormalizedEndpointPath(prev.getEndpoint()),
+            extractNormalizedEndpointPath(updated.getEndpoint()));
+    }
+
+    private String extractNormalizedEndpointPath(String endpoint) {
+        if (endpoint == null || endpoint.isBlank()) {
+            return "";
+        }
+        String rawPath = URI.create(endpoint.trim()).getPath();
+        if (rawPath == null || rawPath.isBlank()) {
+            return "";
+        }
+        String[] parts = rawPath.split(ROOT_PATH);
+        List<String> segments = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            if (!part.isEmpty()) {
+                segments.add(part);
+            }
+        }
+        return segments.isEmpty() ? "" : String.join(ROOT_PATH, segments);
+    }
+
     private boolean hasConnectionChanged(String prevBasePath, StorageConfig prev, StorageConfig updated) {
         return !Objects.equals(prevBasePath, updated.getBasePath())
             || !Objects.equals(prev.getEndpoint(), updated.getEndpoint())
@@ -438,11 +562,50 @@ public class StorageSourceServiceImpl implements StorageSourceService {
             || !Objects.equals(prev.getPassword(), updated.getPassword());
     }
 
-    private Long resolveUpdatedTotalBytes(StorageSource existing, StorageConfig prev, StorageConfig updated) {
-        if (existing.getSourceType() == StorageType.LOCAL || Objects.equals(prev.getQuotaBytes(), updated.getQuotaBytes())) {
+    private Long resolveUpdatedTotalBytes(
+        StorageSource existing, StorageConfig prev, StorageConfig updated, boolean connectionChanged) {
+        long nextQuotaTotal = defaultZeroBytes(updated.getQuotaBytes());
+        if (connectionChanged) {
+            return existing.getSourceType() == StorageType.LOCAL ? ZERO_BYTES : nextQuotaTotal;
+        }
+        if (existing.getSourceType() == StorageType.LOCAL
+            || Objects.equals(prev.getQuotaBytes(), updated.getQuotaBytes())) {
             return existing.getTotalBytes();
         }
-        return updated.getQuotaBytes() != null ? updated.getQuotaBytes() : ZERO_BYTES;
+        if (existing.getSourceType() == StorageType.S3) {
+            return nextQuotaTotal;
+        }
+        long prevFallbackTotal = defaultZeroBytes(prev.getQuotaBytes());
+        if (existing.getLastProbedAt() == null || Objects.equals(existing.getTotalBytes(), prevFallbackTotal)) {
+            return nextQuotaTotal;
+        }
+        return existing.getTotalBytes();
+    }
+
+    private long defaultZeroBytes(Long value) {
+        return value != null ? value : ZERO_BYTES;
+    }
+
+    private void handleNameConflictOrRethrow(DataIntegrityViolationException ex, String operation, String name) {
+        if (SqlStateUtils.isUniqueViolation(ex)) {
+            log.warn("{}存储源名称唯一约束冲突: name={}", operation, name);
+            throw new BusinessException(ErrorCode.CONFLICT, "存储源名称已存在");
+        }
+        throw ex;
+    }
+
+    private void evictS3ClientAfterCommit(Long sourceId) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+            && TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    s3StorageAdapter.evictClient(sourceId);
+                }
+            });
+            return;
+        }
+        s3StorageAdapter.evictClient(sourceId);
     }
 
     private StorageSourceResponse toMaskedResponse(StorageSource source, StorageConfig decrypted) {

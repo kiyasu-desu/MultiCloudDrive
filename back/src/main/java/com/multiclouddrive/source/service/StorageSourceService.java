@@ -23,7 +23,7 @@ public interface StorageSourceService {
      *
      * @param id 存储源主键 ID
      * @return 脱敏后的存储源详情
-     * @throws com.multiclouddrive.common.exception.BusinessException 存储源不存在时抛出 404
+     * @throws com.multiclouddrive.common.exception.BusinessException ID 非法（400）或存储源不存在（404）时抛出
      */
     StorageSourceResponse getSource(Long id);
 
@@ -42,7 +42,7 @@ public interface StorageSourceService {
      * @param id      存储源主键 ID
      * @param request 存储源更新请求参数
      * @return 更新后的脱敏存储源详情
-     * @throws com.multiclouddrive.common.exception.BusinessException 不存在（404）、参数非法（400）或名称冲突（409）时抛出
+     * @throws com.multiclouddrive.common.exception.BusinessException ID 或参数非法（400）、不存在（404）、名称或位置冲突（409）时抛出
      */
     StorageSourceResponse updateSource(Long id, StorageSourceSaveRequest request);
 
@@ -52,7 +52,7 @@ public interface StorageSourceService {
      * @param id      存储源主键 ID
      * @param enabled {@code true} 表示启用，{@code false} 表示人工停用
      * @return 更新后的脱敏存储源详情
-     * @throws com.multiclouddrive.common.exception.BusinessException 存储源不存在时抛出 404
+     * @throws com.multiclouddrive.common.exception.BusinessException ID 非法（400）或存储源不存在（404）时抛出
      */
     StorageSourceResponse updateEnabledStatus(Long id, boolean enabled);
 
@@ -60,7 +60,7 @@ public interface StorageSourceService {
      * 安全删除存储源；若仍存在已纳管的物理文件对象则拒绝删除
      *
      * @param id 存储源主键 ID
-     * @throws com.multiclouddrive.common.exception.BusinessException 不存在（404）或仍存在关联文件（409）时抛出
+     * @throws com.multiclouddrive.common.exception.BusinessException ID 非法（400）、不存在（404）或仍存在关联文件（409）时抛出
      */
     void deleteSource(Long id);
 
@@ -69,7 +69,7 @@ public interface StorageSourceService {
      *
      * @param id 存储源主键 ID
      * @return 解密还原后的 {@link StorageConfig}
-     * @throws com.multiclouddrive.common.exception.BusinessException 存储源不存在时抛出 404
+     * @throws com.multiclouddrive.common.exception.BusinessException ID 非法（400）或存储源不存在（404）时抛出
      */
     StorageConfig loadDecryptedConfig(Long id);
 }

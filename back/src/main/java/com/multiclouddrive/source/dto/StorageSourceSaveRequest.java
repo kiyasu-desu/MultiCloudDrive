@@ -4,7 +4,6 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
-import org.jetbrains.annotations.NotNull;
 
 /**
  * 新增或更新异构存储源请求参数，{@link #toString()} 自动脱敏敏感凭据
@@ -49,7 +48,6 @@ public record StorageSourceSaveRequest(
      */
     private static final String MASKED_VALUE = "******";
 
-    @NotNull
     @Override
     public String toString() {
         String safeEndpoint = endpoint == null ? null : (endpoint.contains("@") ? MASKED_VALUE : endpoint);

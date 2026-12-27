@@ -7,7 +7,6 @@ import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
@@ -19,7 +18,6 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
-import java.sql.SQLException;
 import java.util.stream.Collectors;
 
 /**
@@ -28,36 +26,6 @@ import java.util.stream.Collectors;
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
-
-    /**
-     * PostgreSQL 唯一性约束冲突 SQLState
-     */
-    private static final String SQL_STATE_UNIQUE_VIOLATION = "23505";
-
-    /**
-     * PostgreSQL 外键约束冲突 SQLState
-     */
-    private static final String SQL_STATE_FOREIGN_KEY_VIOLATION = "23503";
-
-    /**
-     * PostgreSQL 非空约束冲突 SQLState
-     */
-    private static final String SQL_STATE_NOT_NULL_VIOLATION = "23502";
-
-    /**
-     * PostgreSQL CHECK 约束冲突 SQLState
-     */
-    private static final String SQL_STATE_CHECK_VIOLATION = "23514";
-
-    /**
-     * PostgreSQL 字符串超长截断 SQLState
-     */
-    private static final String SQL_STATE_STRING_TRUNCATION = "22001";
-
-    /**
-     * 提取 SQLState 时允许遍历的异常因果链最大深度
-     */
-    private static final int MAX_CAUSE_DEPTH = 16;
 
     /**
      * 凭证加解密异常对外脱敏提示文案
@@ -150,18 +118,14 @@ public class GlobalExceptionHandler {
      */
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ApiResponse<Void>> handleDataIntegrityViolation(DataIntegrityViolationException ex) {
-        String sqlState = extractSqlState(ex);
-        if (ex instanceof DuplicateKeyException
-            || SQL_STATE_UNIQUE_VIOLATION.equals(sqlState)
-            || SQL_STATE_FOREIGN_KEY_VIOLATION.equals(sqlState)) {
+        String sqlState = SqlStateUtils.extractSqlState(ex);
+        if (SqlStateUtils.isConflictViolation(ex, sqlState)) {
             log.warn("数据库完整性约束冲突: type={}, sqlState={}", ex.getClass().getSimpleName(), sqlState);
             return ResponseEntity
                 .status(ErrorCode.CONFLICT.getHttpStatus())
                 .body(ApiResponse.fail(ErrorCode.CONFLICT, CONFLICT_INTEGRITY_MESSAGE));
         }
-        if (SQL_STATE_NOT_NULL_VIOLATION.equals(sqlState)
-            || SQL_STATE_CHECK_VIOLATION.equals(sqlState)
-            || SQL_STATE_STRING_TRUNCATION.equals(sqlState)) {
+        if (SqlStateUtils.isInvalidDataViolation(sqlState)) {
             log.warn("数据库字段约束校验失败: type={}, sqlState={}", ex.getClass().getSimpleName(), sqlState);
             return ResponseEntity
                 .status(ErrorCode.BAD_REQUEST.getHttpStatus())
@@ -171,24 +135,6 @@ public class GlobalExceptionHandler {
         return ResponseEntity
             .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
             .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR));
-    }
-
-    private String extractSqlState(Throwable ex) {
-        Throwable current = ex;
-        for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++) {
-            if (current instanceof SQLException sqlException) {
-                String sqlState = sqlException.getSQLState();
-                if (sqlState != null && !sqlState.isBlank()) {
-                    return sqlState;
-                }
-            }
-            Throwable cause = current.getCause();
-            if (cause == current) {
-                break;
-            }
-            current = cause;
-        }
-        return null;
     }
 
     @ExceptionHandler(Exception.class)
