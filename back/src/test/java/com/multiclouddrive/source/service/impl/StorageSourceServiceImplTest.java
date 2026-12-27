@@ -1,6 +1,7 @@
 package com.multiclouddrive.source.service.impl;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.multiclouddrive.common.api.ErrorCode;
@@ -32,6 +33,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -314,6 +316,58 @@ class StorageSourceServiceImplTest {
         assertErrorCode(() -> service.createSource(localReq("collapse", "sub/..", 50)), ErrorCode.BAD_REQUEST);
         assertErrorCode(() -> service.createSource(localReq("nul", "data\0dir", 50)), ErrorCode.BAD_REQUEST);
         assertErrorCode(() -> service.createSource(localReq("newline", "data\ndir", 50)), ErrorCode.BAD_REQUEST);
+        assertErrorCode(() -> service.createSource(localReq("leading-newline", "\ndata/dir", 50)), ErrorCode.BAD_REQUEST);
+        assertErrorCode(() -> service.createSource(localReq("trailing-nul", "data/dir\0", 50)), ErrorCode.BAD_REQUEST);
+        assertErrorCode(() -> service.createSource(localReq("trailing-crlf", "data/dir\r\n", 50)), ErrorCode.BAD_REQUEST);
+    }
+
+    /**
+     * 验证纯元数据更新不触碰容量与健康列，且无关联文件时变更物理位置会重置 used_bytes 与探活指标
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void shouldSkipCapacityAndHealthColumnsOnMetadataOnlyUpdateAndResetUsedBytesOnLocationChange() {
+        StorageSource s3 = buildStoredS3Source(70L);
+        s3.setUsedBytes(256L);
+        when(storageSourceMapper.selectById(70L)).thenReturn(s3);
+        when(storageSourceMapper.selectCount(any())).thenReturn(0L);
+        when(storageSourceMapper.countFileObjects(70L)).thenReturn(0L);
+        when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
+
+        StorageSourceResponse metaResp = service.updateSource(
+            70L,
+            s3Req("MinIO 仅改元数据", "S3", "/archive", 95, 1024L, "http://localhost:9000", null, null)
+        );
+        assertThat(metaResp.usedBytes()).isEqualTo(256L);
+
+        StorageSourceResponse movedResp = service.updateSource(
+            70L,
+            s3Req("MinIO 迁移位置", "S3", "/moved", 95, 1024L, "http://localhost:9000", null, null)
+        );
+        assertThat(movedResp.usedBytes()).isZero();
+        assertThat(movedResp.healthStatus()).isEqualTo(HealthStatus.UNVERIFIED);
+
+        ArgumentCaptor<LambdaUpdateWrapper<StorageSource>> wrapperCaptor = ArgumentCaptor.forClass(LambdaUpdateWrapper.class);
+        verify(storageSourceMapper, times(2)).update(isNull(), wrapperCaptor.capture());
+        List<LambdaUpdateWrapper<StorageSource>> wrappers = wrapperCaptor.getAllValues();
+
+        String metaSqlSet = wrappers.get(0).getSqlSet();
+        assertThat(metaSqlSet).doesNotContain(
+            "total_bytes",
+            "used_bytes",
+            "health_status",
+            "last_latency_ms",
+            "last_probed_at"
+        );
+
+        String movedSqlSet = wrappers.get(1).getSqlSet();
+        assertThat(movedSqlSet).contains(
+            "total_bytes",
+            "used_bytes",
+            "health_status",
+            "last_latency_ms",
+            "last_probed_at"
+        );
     }
 
     /**

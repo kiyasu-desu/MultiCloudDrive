@@ -177,50 +177,15 @@ public class StorageSourceServiceImpl implements StorageSourceService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请求体不能为空");
         }
         StorageSource existing = requireSource(id);
-        boolean hasSourceType = request.sourceType() != null && !request.sourceType().isBlank();
-        if (hasSourceType && StorageType.fromCode(request.sourceType()) != existing.getSourceType()) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持直接修改存储源类型，请新建存储源");
-        }
+        assertSourceTypeUnchanged(request.sourceType(), existing.getSourceType());
         String name = normalizeAndValidateName(request.name());
         validateWeightAndQuota(request.priorityWeight(), request.quotaBytes());
         assertNameUnique(name, id);
 
         StorageConfig previous = decryptConfig(existing);
         StorageConfig updated = buildAndValidateConfig(id, existing.getSourceType(), request, previous);
-        if (hasLocationChanged(existing.getSourceType(), existing.getBasePath(), previous, updated)
-            && storageSourceMapper.countFileObjects(id) > ZERO_COUNT) {
-            throw new BusinessException(
-                ErrorCode.CONFLICT,
-                "该存储源下仍存在已纳管文件，不支持修改基准路径、存储桶或 WebDAV 挂载路径"
-            );
-        }
-
-        boolean connectionChanged = hasConnectionChanged(existing.getBasePath(), previous, updated);
-        boolean resetHealthStatus = connectionChanged && existing.getHealthStatus() != HealthStatus.DISABLED;
-        String encryptedConfig = storageConfigCodec.encryptConfig(updated);
-        Long totalBytes = resolveUpdatedTotalBytes(existing, previous, updated, connectionChanged);
-        int weight = request.priorityWeight() != null ? request.priorityWeight() : existing.getPriorityWeight();
-        HealthStatus status = resetHealthStatus ? HealthStatus.UNVERIFIED : existing.getHealthStatus();
-        Integer latency = connectionChanged ? null : existing.getLastLatencyMs();
-        Instant probedAt = connectionChanged ? null : existing.getLastProbedAt();
-        Instant now = Instant.now();
-
-        LambdaUpdateWrapper<StorageSource> wrapper = new LambdaUpdateWrapper<StorageSource>()
-            .eq(StorageSource::getId, id)
-            .set(StorageSource::getName, name)
-            .set(StorageSource::getBasePath, updated.getBasePath())
-            .set(StorageSource::getEncryptedConfig, encryptedConfig)
-            .set(StorageSource::getTotalBytes, totalBytes)
-            .set(StorageSource::getPriorityWeight, weight)
-            .set(StorageSource::getUpdatedAt, now);
-        if (resetHealthStatus) {
-            wrapper.set(StorageSource::getHealthStatus, HealthStatus.UNVERIFIED);
-        }
-        if (connectionChanged) {
-            wrapper.set(StorageSource::getLastLatencyMs, null)
-                .set(StorageSource::getLastProbedAt, null);
-        }
-
+        SourceUpdateState state = buildUpdateState(existing, name, request.priorityWeight(), previous, updated);
+        LambdaUpdateWrapper<StorageSource> wrapper = buildUpdateWrapper(id, state);
         try {
             int affected = storageSourceMapper.update(null, wrapper);
             if (affected == ZERO_AFFECTED_ROWS) {
@@ -229,20 +194,89 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         } catch (DataIntegrityViolationException ex) {
             handleNameConflictOrRethrow(ex, "更新", name);
         }
-        if (connectionChanged && existing.getSourceType() == StorageType.S3) {
+        if (state.connectionChanged() && existing.getSourceType() == StorageType.S3) {
             evictS3ClientAfterCommit(id);
         }
-        existing.setName(name);
-        existing.setBasePath(updated.getBasePath());
-        existing.setEncryptedConfig(encryptedConfig);
-        existing.setTotalBytes(totalBytes);
-        existing.setPriorityWeight(weight);
-        existing.setHealthStatus(status);
-        existing.setLastLatencyMs(latency);
-        existing.setLastProbedAt(probedAt);
-        existing.setUpdatedAt(now);
-        log.info("更新存储源成功: id={}, type={}, connectionChanged={}", id, existing.getSourceType(), connectionChanged);
+        applyUpdateState(existing, state);
+        log.info("更新存储源成功: id={}, type={}, connectionChanged={}",
+            id, existing.getSourceType(), state.connectionChanged());
         return toMaskedResponse(existing, updated);
+    }
+
+    private void assertSourceTypeUnchanged(String rawSourceType, StorageType existingType) {
+        boolean hasSourceType = rawSourceType != null && !rawSourceType.isBlank();
+        if (hasSourceType && StorageType.fromCode(rawSourceType) != existingType) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持直接修改存储源类型，请新建存储源");
+        }
+    }
+
+    private SourceUpdateState buildUpdateState(
+        StorageSource existing,
+        String name,
+        Integer priorityWeight,
+        StorageConfig previous,
+        StorageConfig updated
+    ) {
+        boolean locationChanged = hasLocationChanged(existing.getSourceType(), existing.getBasePath(), previous, updated);
+        if (locationChanged && storageSourceMapper.countFileObjects(existing.getId()) > ZERO_COUNT) {
+            throw new BusinessException(
+                ErrorCode.CONFLICT,
+                "该存储源下仍存在已纳管文件，不支持修改基准路径、存储桶或 WebDAV 挂载路径"
+            );
+        }
+        boolean connectionChanged = hasConnectionChanged(existing.getBasePath(), previous, updated);
+        boolean resetHealthStatus = connectionChanged && existing.getHealthStatus() != HealthStatus.DISABLED;
+        String encryptedConfig = storageConfigCodec.encryptConfig(updated);
+        Long totalBytes = resolveUpdatedTotalBytes(existing, previous, updated, connectionChanged);
+        boolean updateTotalBytes = connectionChanged || !Objects.equals(totalBytes, existing.getTotalBytes());
+        int weight = priorityWeight != null ? priorityWeight : existing.getPriorityWeight();
+        HealthStatus status = resetHealthStatus ? HealthStatus.UNVERIFIED : existing.getHealthStatus();
+        Integer latency = connectionChanged ? null : existing.getLastLatencyMs();
+        Instant probedAt = connectionChanged ? null : existing.getLastProbedAt();
+        return new SourceUpdateState(
+            name, updated.getBasePath(), encryptedConfig, totalBytes, updateTotalBytes,
+            weight, status, latency, probedAt, Instant.now(),
+            locationChanged, connectionChanged, resetHealthStatus
+        );
+    }
+
+    private LambdaUpdateWrapper<StorageSource> buildUpdateWrapper(Long id, SourceUpdateState state) {
+        LambdaUpdateWrapper<StorageSource> wrapper = new LambdaUpdateWrapper<StorageSource>()
+            .eq(StorageSource::getId, id)
+            .set(StorageSource::getName, state.name())
+            .set(StorageSource::getBasePath, state.basePath())
+            .set(StorageSource::getEncryptedConfig, state.encryptedConfig())
+            .set(StorageSource::getPriorityWeight, state.weight())
+            .set(StorageSource::getUpdatedAt, state.now());
+        if (state.updateTotalBytes()) {
+            wrapper.set(StorageSource::getTotalBytes, state.totalBytes());
+        }
+        if (state.locationChanged()) {
+            wrapper.set(StorageSource::getUsedBytes, ZERO_BYTES);
+        }
+        if (state.resetHealthStatus()) {
+            wrapper.set(StorageSource::getHealthStatus, HealthStatus.UNVERIFIED);
+        }
+        if (state.connectionChanged()) {
+            wrapper.set(StorageSource::getLastLatencyMs, null)
+                .set(StorageSource::getLastProbedAt, null);
+        }
+        return wrapper;
+    }
+
+    private void applyUpdateState(StorageSource existing, SourceUpdateState state) {
+        existing.setName(state.name());
+        existing.setBasePath(state.basePath());
+        existing.setEncryptedConfig(state.encryptedConfig());
+        existing.setTotalBytes(state.totalBytes());
+        if (state.locationChanged()) {
+            existing.setUsedBytes(ZERO_BYTES);
+        }
+        existing.setPriorityWeight(state.weight());
+        existing.setHealthStatus(state.status());
+        existing.setLastLatencyMs(state.latency());
+        existing.setLastProbedAt(state.probedAt());
+        existing.setUpdatedAt(state.now());
     }
 
     @Override
@@ -382,13 +416,13 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         if (rawBasePath == null || rawBasePath.isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "本地存储源基准目录不能为空");
         }
-        String trimmed = rawBasePath.trim();
-        for (int i = 0; i < trimmed.length(); i++) {
-            char ch = trimmed.charAt(i);
+        for (int i = 0; i < rawBasePath.length(); i++) {
+            char ch = rawBasePath.charAt(i);
             if (ch == NUL_CHAR || Character.isISOControl(ch)) {
                 throw new BusinessException(ErrorCode.BAD_REQUEST, "本地存储源基准目录包含非法控制字符");
             }
         }
+        String trimmed = rawBasePath.trim();
         try {
             return Path.of(trimmed);
         } catch (InvalidPathException ex) {
@@ -460,7 +494,7 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         } catch (IllegalArgumentException ex) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, label + " 端点地址格式非法");
         }
-        boolean invalidPort = isInvalidPort(label, uri);
+        boolean invalidPort = validateAuthorityAndPort(label, uri);
         if (invalidPort) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, label + " 端点端口必须在 1 到 65535 之间");
         }
@@ -477,7 +511,7 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         return trimmed;
     }
 
-    private static boolean isInvalidPort(String label, URI uri) {
+    private static boolean validateAuthorityAndPort(String label, URI uri) {
         String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
         boolean validScheme = HTTP_SCHEME.equals(scheme) || HTTPS_SCHEME.equals(scheme);
         boolean validHost = uri.getHost() != null && !uri.getHost().isBlank();
@@ -620,5 +654,39 @@ public class StorageSourceServiceImpl implements StorageSourceService {
             decrypted.getSecretKey() != null && !decrypted.getSecretKey().isEmpty(),
             decrypted.getPassword() != null && !decrypted.getPassword().isEmpty()
         );
+    }
+
+    /**
+     * 存储源更新计算结果快照，用于解耦校验、SQL 构建与内存实体回填
+     *
+     * @param name              规范化后的存储源名称
+     * @param basePath          规范化后的基准路径
+     * @param encryptedConfig   加密后的配置密文
+     * @param totalBytes        更新后的总容量（字节）
+     * @param updateTotalBytes  是否需要向数据库写入 {@code total_bytes}
+     * @param weight            更新后的路由优先级权重
+     * @param status            更新后的节点健康状态
+     * @param latency           更新后的最近探活耗时（毫秒）
+     * @param probedAt          更新后的最近探活时间
+     * @param now               本次更新时间戳
+     * @param locationChanged   是否变更物理定位（目录、桶或 WebDAV 挂载路径）
+     * @param connectionChanged 是否变更任一连接参数
+     * @param resetHealthStatus 是否需要重置非禁用节点健康状态为 {@code UNVERIFIED}
+     */
+    private record SourceUpdateState(
+        String name,
+        String basePath,
+        String encryptedConfig,
+        Long totalBytes,
+        boolean updateTotalBytes,
+        int weight,
+        HealthStatus status,
+        Integer latency,
+        Instant probedAt,
+        Instant now,
+        boolean locationChanged,
+        boolean connectionChanged,
+        boolean resetHealthStatus
+    ) {
     }
 }

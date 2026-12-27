@@ -2,6 +2,7 @@ package com.multiclouddrive.source;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -69,10 +70,22 @@ class StorageSourceCrudIntegrationTest {
     private JdbcTemplate jdbcTemplate;
 
     /**
+     * 用例执行前预清理测试前缀残留数据，避免异常中断引发偶发 409
+     */
+    @BeforeEach
+    void setUp() {
+        cleanUpTestData();
+    }
+
+    /**
      * 清理当前测试前缀产生的 file_object 与 storage_source 记录
      */
     @AfterEach
     void tearDown() {
+        cleanUpTestData();
+    }
+
+    private void cleanUpTestData() {
         jdbcTemplate.update(
             "DELETE FROM file_object WHERE storage_source_id IN (SELECT id FROM storage_source WHERE name LIKE ?)",
             TEST_NAME_PREFIX + "%"
