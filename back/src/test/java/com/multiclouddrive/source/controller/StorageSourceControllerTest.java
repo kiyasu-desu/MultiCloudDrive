@@ -2,8 +2,10 @@ package com.multiclouddrive.source.controller;
 
 import com.multiclouddrive.common.exception.GlobalExceptionHandler;
 import com.multiclouddrive.security.CredentialCryptoException;
+import com.multiclouddrive.source.dto.StorageProbeResponse;
 import com.multiclouddrive.source.dto.StorageSourceResponse;
 import com.multiclouddrive.source.dto.StorageSourceSaveRequest;
+import com.multiclouddrive.source.service.StorageHealthService;
 import com.multiclouddrive.source.service.StorageSourceService;
 import com.multiclouddrive.storage.model.HealthStatus;
 import com.multiclouddrive.storage.model.StorageType;
@@ -53,6 +55,12 @@ class StorageSourceControllerTest {
      */
     @MockitoBean
     private StorageSourceService storageSourceService;
+
+    /**
+     * 模拟的存储源健康探活服务
+     */
+    @MockitoBean
+    private StorageHealthService storageHealthService;
 
     /**
      * 验证查询全部与单个存储源接口正常路由并返回脱敏字段
@@ -218,6 +226,74 @@ class StorageSourceControllerTest {
         mockMvc.perform(get("/api/v1/sources"))
             .andExpect(status().isInternalServerError())
             .andExpect(jsonPath("$.code").value(500));
+    }
+
+    /**
+     * 验证保存前连通性预检与已保存源健康探活接口路由及请求脱敏
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldTestConnectionAndProbeSavedSourceViaRestEndpoints() throws Exception {
+        Instant now = Instant.parse("2026-12-27T09:00:00Z");
+        StorageProbeResponse precheck = new StorageProbeResponse(
+            1L, Boolean.TRUE, HealthStatus.ONLINE, HealthStatus.ONLINE,
+            28L, 1048576L, 4096L, "S3 存储桶可达", now
+        );
+        StorageProbeResponse degraded = new StorageProbeResponse(
+            1L, Boolean.FALSE, HealthStatus.OFFLINE, HealthStatus.DEGRADED,
+            1500L, 1048576L, 4096L, "S3 存储源连接失败", now
+        );
+        when(storageHealthService.testConnection(any(StorageSourceSaveRequest.class), eq(1L))).thenReturn(precheck);
+        when(storageHealthService.probeSource(1L)).thenReturn(degraded);
+
+        mockMvc.perform(post("/api/v1/sources/test-connection")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"sourceId\":1,\"sourceType\":\"S3\",\"endpoint\":\"http://localhost:9000\",\"bucket\":\"demo\"}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.reachable").value(true))
+            .andExpect(jsonPath("$.data.probeStatus").value("ONLINE"))
+            .andExpect(jsonPath("$.data.sourceHealthStatus").value("ONLINE"))
+            .andExpect(jsonPath("$.data.latencyMs").value(28))
+            .andExpect(jsonPath("$.data.totalBytes").value(1048576))
+            .andExpect(jsonPath("$.data.usedBytes").value(4096));
+
+        mockMvc.perform(post("/api/v1/sources/1/test"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.reachable").value(false))
+            .andExpect(jsonPath("$.data.probeStatus").value("OFFLINE"))
+            .andExpect(jsonPath("$.data.sourceHealthStatus").value("DEGRADED"));
+
+        StorageSourceController.ConnectionTestRequest redacted = new StorageSourceController.ConnectionTestRequest(
+            1L, "S3", "/", 1024L, "http://user:embed-pass@localhost:9000", "us-east-1", "demo",
+            "plain-ak-1234", "plain-sk-5678", Boolean.TRUE, "dav-user", "plain-dav-pass"
+        );
+        assertThat(redacted.toString())
+            .doesNotContain("embed-pass")
+            .doesNotContain("plain-ak-1234")
+            .doesNotContain("plain-sk-5678")
+            .doesNotContain("plain-dav-pass");
+
+        verify(storageHealthService).testConnection(any(StorageSourceSaveRequest.class), eq(1L));
+        verify(storageHealthService).probeSource(1L);
+    }
+
+    /**
+     * 验证非法连通性预检请求参数被 Bean Validation 拦截并返回 400
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRejectInvalidConnectionTestPayloadWith400() throws Exception {
+        mockMvc.perform(post("/api/v1/sources/test-connection")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"sourceId\":0,\"quotaBytes\":-1}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        verifyNoInteractions(storageHealthService);
     }
 
     private StorageSourceResponse buildSampleResponse(HealthStatus status) {

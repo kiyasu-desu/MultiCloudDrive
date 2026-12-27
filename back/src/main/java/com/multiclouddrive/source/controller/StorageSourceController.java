@@ -1,11 +1,15 @@
 package com.multiclouddrive.source.controller;
 
 import com.multiclouddrive.common.api.ApiResponse;
+import com.multiclouddrive.source.dto.StorageProbeResponse;
 import com.multiclouddrive.source.dto.StorageSourceResponse;
 import com.multiclouddrive.source.dto.StorageSourceSaveRequest;
+import com.multiclouddrive.source.service.StorageHealthService;
 import com.multiclouddrive.source.service.StorageSourceService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -31,6 +35,11 @@ public class StorageSourceController {
      * 存储源业务管理服务
      */
     private final StorageSourceService storageSourceService;
+
+    /**
+     * 存储源健康探活服务
+     */
+    private final StorageHealthService storageHealthService;
 
     /**
      * 查询全部异构存储源脱敏列表
@@ -73,8 +82,8 @@ public class StorageSourceController {
      */
     @PutMapping("/{id}")
     public ApiResponse<StorageSourceResponse> updateSource(
-            @PathVariable Long id,
-            @Valid @RequestBody StorageSourceSaveRequest request
+        @PathVariable Long id,
+        @Valid @RequestBody StorageSourceSaveRequest request
     ) {
         return ApiResponse.ok(storageSourceService.updateSource(id, request));
     }
@@ -88,8 +97,8 @@ public class StorageSourceController {
      */
     @PatchMapping("/{id}/status")
     public ApiResponse<StorageSourceResponse> updateStatus(
-            @PathVariable Long id,
-            @Valid @RequestBody StatusUpdateRequest request
+        @PathVariable Long id,
+        @Valid @RequestBody StatusUpdateRequest request
     ) {
         return ApiResponse.ok(storageSourceService.updateEnabledStatus(id, request.enabled()));
     }
@@ -107,13 +116,138 @@ public class StorageSourceController {
     }
 
     /**
+     * 保存前预检存储源连通性与容量
+     *
+     * @param request 待预检的连接参数请求体
+     * @return 预检结果
+     */
+    @PostMapping("/test-connection")
+    public ApiResponse<StorageProbeResponse> testConnection(
+        @Valid @RequestBody ConnectionTestRequest request
+    ) {
+        return ApiResponse.ok(storageHealthService.testConnection(request.toSaveRequest(), request.sourceId()));
+    }
+
+    /**
+     * 对已保存存储源执行一次健康探活并更新状态与采样日志
+     *
+     * @param id 存储源 ID
+     * @return 探活结果与最新聚合健康状态
+     */
+    @PostMapping("/{id}/test")
+    public ApiResponse<StorageProbeResponse> probeSource(@PathVariable Long id) {
+        return ApiResponse.ok(storageHealthService.probeSource(id));
+    }
+
+    /**
      * 存储源启停状态更新请求体
      *
      * @param enabled {@code true} 表示启用，{@code false} 表示人工停用
      */
     public record StatusUpdateRequest(
-            @NotNull(message = "启用状态不能为空")
-            Boolean enabled
+        @NotNull(message = "启用状态不能为空")
+        Boolean enabled
     ) {
+    }
+
+    /**
+     * 存储源保存前连通性预检请求体
+     *
+     * @param sourceId        编辑态已有存储源 ID，新建预检时可为 {@code null}
+     * @param sourceType      存储源类型编码
+     * @param basePath        基准挂载目录或对象前缀
+     * @param quotaBytes      可选逻辑配额上限（字节）
+     * @param endpoint        远端服务端点 URL
+     * @param region          对象存储区域标识
+     * @param bucket          对象存储桶名称
+     * @param accessKey       对象存储访问键
+     * @param secretKey       对象存储访问密钥
+     * @param pathStyleAccess 是否启用 Path-Style 访问模式
+     * @param username        WebDAV 认证用户名
+     * @param password        WebDAV 认证密码
+     */
+    public record ConnectionTestRequest(
+        @Min(value = MIN_SOURCE_ID, message = "存储源 ID 必须大于或等于 1")
+        Long sourceId,
+        String sourceType,
+        @Size(max = MAX_BASE_PATH_LENGTH, message = "基准路径长度不能超过 512 个字符")
+        String basePath,
+        @Min(value = MIN_QUOTA_BYTES, message = "逻辑配额不能小于 0")
+        Long quotaBytes,
+        String endpoint,
+        String region,
+        String bucket,
+        String accessKey,
+        String secretKey,
+        Boolean pathStyleAccess,
+        String username,
+        String password
+    ) {
+
+        /**
+         * 合法存储源 ID 最小值
+         */
+        private static final long MIN_SOURCE_ID = 1L;
+
+        /**
+         * 基准路径最大字符长度
+         */
+        private static final int MAX_BASE_PATH_LENGTH = 512;
+
+        /**
+         * 逻辑配额最小值（字节）
+         */
+        private static final long MIN_QUOTA_BYTES = 0L;
+
+        /**
+         * 敏感字段脱敏占位符
+         */
+        private static final String MASKED_VALUE = "******";
+
+        /**
+         * 转换为通用存储源配置请求对象以复用参数校验逻辑
+         *
+         * @return 名称与优先级权重置空的 {@link StorageSourceSaveRequest}
+         */
+        public StorageSourceSaveRequest toSaveRequest() {
+            return new StorageSourceSaveRequest(
+                null,
+                sourceType,
+                basePath,
+                null,
+                quotaBytes,
+                endpoint,
+                region,
+                bucket,
+                accessKey,
+                secretKey,
+                pathStyleAccess,
+                username,
+                password
+            );
+        }
+
+        /**
+         * 返回脱敏后的预检请求摘要文本，禁止输出明文凭据
+         *
+         * @return 脱敏后的摘要字符串
+         */
+        @Override
+        public String toString() {
+            String safeEndpoint = endpoint == null ? null : (endpoint.contains("@") ? MASKED_VALUE : endpoint);
+            return "ConnectionTestRequest{sourceId=" + sourceId
+                + ", sourceType='" + sourceType
+                + "', basePath='" + basePath
+                + "', quotaBytes=" + quotaBytes
+                + ", endpoint='" + safeEndpoint
+                + "', region='" + region
+                + "', bucket='" + bucket
+                + "', accessKey='" + (accessKey != null ? MASKED_VALUE : null)
+                + "', secretKey='" + (secretKey != null ? MASKED_VALUE : null)
+                + "', pathStyleAccess=" + pathStyleAccess
+                + ", username='" + username
+                + "', password='" + (password != null ? MASKED_VALUE : null)
+                + "'}";
+        }
     }
 }

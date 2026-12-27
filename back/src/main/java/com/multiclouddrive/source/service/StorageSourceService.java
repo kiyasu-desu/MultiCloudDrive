@@ -72,4 +72,17 @@ public interface StorageSourceService {
      * @throws com.multiclouddrive.common.exception.BusinessException ID 非法（400）或存储源不存在（404）时抛出
      */
     StorageConfig loadDecryptedConfig(Long id);
+
+    /**
+     * 校验并构建用于保存前连通性预检的运行时配置
+     *
+     * <p>当 {@code existingSourceId} 非空时，加载已有存储源并按更新语义复用未填写的敏感凭据；
+     * 返回配置中的 {@code sourceId} 始终置为 {@code null}，避免未保存测试污染客户端缓存
+     *
+     * @param request          待校验的连接参数请求
+     * @param existingSourceId 编辑态已有存储源 ID，新建预检时可为 {@code null}
+     * @return 校验后的临时运行时 {@link StorageConfig}
+     * @throws com.multiclouddrive.common.exception.BusinessException 参数非法（400）或已有存储源不存在（404）时抛出
+     */
+    StorageConfig resolveValidatedConfig(StorageSourceSaveRequest request, Long existingSourceId);
 }
