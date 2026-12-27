@@ -7,6 +7,7 @@ import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
@@ -18,6 +19,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.sql.SQLException;
 import java.util.stream.Collectors;
 
 /**
@@ -27,82 +29,174 @@ import java.util.stream.Collectors;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    /**
+     * PostgreSQL 唯一性约束冲突 SQLState
+     */
+    private static final String SQL_STATE_UNIQUE_VIOLATION = "23505";
+
+    /**
+     * PostgreSQL 外键约束冲突 SQLState
+     */
+    private static final String SQL_STATE_FOREIGN_KEY_VIOLATION = "23503";
+
+    /**
+     * PostgreSQL 非空约束冲突 SQLState
+     */
+    private static final String SQL_STATE_NOT_NULL_VIOLATION = "23502";
+
+    /**
+     * PostgreSQL CHECK 约束冲突 SQLState
+     */
+    private static final String SQL_STATE_CHECK_VIOLATION = "23514";
+
+    /**
+     * PostgreSQL 字符串超长截断 SQLState
+     */
+    private static final String SQL_STATE_STRING_TRUNCATION = "22001";
+
+    /**
+     * 提取 SQLState 时允许遍历的异常因果链最大深度
+     */
+    private static final int MAX_CAUSE_DEPTH = 16;
+
+    /**
+     * 凭证加解密异常对外脱敏提示文案
+     */
+    private static final String CRYPTO_ERROR_CLIENT_MESSAGE = "凭证加解密处理异常，请检查服务端安全配置";
+
+    /**
+     * 唯一性或外键冲突对外提示文案
+     */
+    private static final String CONFLICT_INTEGRITY_MESSAGE = "数据存在唯一性或关联引用冲突，请检查后重试";
+
+    /**
+     * 字段约束或长度非法对外提示文案
+     */
+    private static final String INVALID_DATA_INTEGRITY_MESSAGE = "提交的数据不符合约束要求，请检查后重试";
+
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ApiResponse<Void>> handleBusinessException(BusinessException ex) {
         ErrorCode errorCode = ex.getErrorCode();
         log.warn("业务异常 [{}]: {}", errorCode.getCode(), ex.getMessage());
         return ResponseEntity
-                .status(errorCode.getHttpStatus())
-                .body(ApiResponse.fail(errorCode, ex.getMessage()));
+            .status(errorCode.getHttpStatus())
+            .body(ApiResponse.fail(errorCode, ex.getMessage()));
     }
 
     @ExceptionHandler({MethodArgumentNotValidException.class, BindException.class})
     public ResponseEntity<ApiResponse<Void>> handleBindException(BindException ex) {
         String message = ex.getBindingResult().getFieldErrors().stream()
-                .map(this::formatFieldError)
-                .collect(Collectors.joining("; "));
+            .map(this::formatFieldError)
+            .collect(Collectors.joining("; "));
         if (message.isBlank()) {
             message = ErrorCode.BAD_REQUEST.getDefaultMessage();
         }
         return ResponseEntity
-                .status(ErrorCode.BAD_REQUEST.getHttpStatus())
-                .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, message));
+            .status(ErrorCode.BAD_REQUEST.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, message));
     }
 
     @ExceptionHandler(ConstraintViolationException.class)
     public ResponseEntity<ApiResponse<Void>> handleConstraintViolation(ConstraintViolationException ex) {
         String message = ex.getConstraintViolations().stream()
-                .map(ConstraintViolation::getMessage)
-                .collect(Collectors.joining("; "));
+            .map(ConstraintViolation::getMessage)
+            .collect(Collectors.joining("; "));
         if (message.isBlank()) {
             message = ErrorCode.BAD_REQUEST.getDefaultMessage();
         }
         return ResponseEntity
-                .status(ErrorCode.BAD_REQUEST.getHttpStatus())
-                .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, message));
+            .status(ErrorCode.BAD_REQUEST.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, message));
     }
 
     @ExceptionHandler({
-            HttpMessageNotReadableException.class,
-            MissingServletRequestParameterException.class,
-            MethodArgumentTypeMismatchException.class
+        HttpMessageNotReadableException.class,
+        MissingServletRequestParameterException.class,
+        MethodArgumentTypeMismatchException.class
     })
     public ResponseEntity<ApiResponse<Void>> handleBadRequest(Exception ex) {
         log.warn("请求参数解析失败: {}", ex.getMessage());
         return ResponseEntity
-                .status(ErrorCode.BAD_REQUEST.getHttpStatus())
-                .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, "请求参数格式非法或缺失必填参数"));
+            .status(ErrorCode.BAD_REQUEST.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, "请求参数格式非法或缺失必填参数"));
     }
 
     @ExceptionHandler(NoResourceFoundException.class)
-    public ResponseEntity<ApiResponse<Void>> handleNoResourceFound(NoResourceFoundException ex) {
+    public ResponseEntity<ApiResponse<Void>> handleNoResourceFound() {
         return ResponseEntity
-                .status(ErrorCode.NOT_FOUND.getHttpStatus())
-                .body(ApiResponse.fail(ErrorCode.NOT_FOUND, "请求的资源不存在"));
+            .status(ErrorCode.NOT_FOUND.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.NOT_FOUND, "请求的资源不存在"));
     }
 
+    /**
+     * 拦截凭证加解密异常，服务端记录安全摘要，客户端统一返回脱敏 500 提示
+     *
+     * @param ex 凭证加解密异常
+     * @return 脱敏后的 500 错误响应
+     */
     @ExceptionHandler(CredentialCryptoException.class)
     public ResponseEntity<ApiResponse<Void>> handleCredentialCryptoException(CredentialCryptoException ex) {
         log.error("凭证加解密异常: {}", ex.getMessage());
         return ResponseEntity
-                .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
-                .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR, ex.getMessage()));
+            .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR, CRYPTO_ERROR_CLIENT_MESSAGE));
     }
 
+    /**
+     * 拦截数据库完整性约束异常，按根因 SQLState 精准映射为 409、400 或 500
+     *
+     * @param ex 数据库完整性约束异常
+     * @return 脱敏后的统一错误响应
+     */
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ApiResponse<Void>> handleDataIntegrityViolation(DataIntegrityViolationException ex) {
-        log.warn("数据库完整性约束冲突: {}", ex.getClass().getSimpleName());
-        return ResponseEntity
+        String sqlState = extractSqlState(ex);
+        if (ex instanceof DuplicateKeyException
+            || SQL_STATE_UNIQUE_VIOLATION.equals(sqlState)
+            || SQL_STATE_FOREIGN_KEY_VIOLATION.equals(sqlState)) {
+            log.warn("数据库完整性约束冲突: type={}, sqlState={}", ex.getClass().getSimpleName(), sqlState);
+            return ResponseEntity
                 .status(ErrorCode.CONFLICT.getHttpStatus())
-                .body(ApiResponse.fail(ErrorCode.CONFLICT, "数据存在唯一性或关联引用冲突，请检查后重试"));
+                .body(ApiResponse.fail(ErrorCode.CONFLICT, CONFLICT_INTEGRITY_MESSAGE));
+        }
+        if (SQL_STATE_NOT_NULL_VIOLATION.equals(sqlState)
+            || SQL_STATE_CHECK_VIOLATION.equals(sqlState)
+            || SQL_STATE_STRING_TRUNCATION.equals(sqlState)) {
+            log.warn("数据库字段约束校验失败: type={}, sqlState={}", ex.getClass().getSimpleName(), sqlState);
+            return ResponseEntity
+                .status(ErrorCode.BAD_REQUEST.getHttpStatus())
+                .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, INVALID_DATA_INTEGRITY_MESSAGE));
+        }
+        log.error("未分类数据库完整性异常: type={}, sqlState={}", ex.getClass().getSimpleName(), sqlState);
+        return ResponseEntity
+            .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR));
+    }
+
+    private String extractSqlState(Throwable ex) {
+        Throwable current = ex;
+        for (int depth = 0; current != null && depth < MAX_CAUSE_DEPTH; depth++) {
+            if (current instanceof SQLException sqlException) {
+                String sqlState = sqlException.getSQLState();
+                if (sqlState != null && !sqlState.isBlank()) {
+                    return sqlState;
+                }
+            }
+            Throwable cause = current.getCause();
+            if (cause == current) {
+                break;
+            }
+            current = cause;
+        }
+        return null;
     }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Void>> handleUnexpectedException(Exception ex) {
         log.error("未捕获系统异常", ex);
         return ResponseEntity
-                .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
-                .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR));
+            .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR));
     }
 
     private String formatFieldError(FieldError fieldError) {
