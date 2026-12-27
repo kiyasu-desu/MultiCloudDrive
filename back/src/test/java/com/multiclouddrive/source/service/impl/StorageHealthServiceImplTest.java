@@ -35,12 +35,20 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.scheduling.config.FixedDelayTask;
+import org.springframework.scheduling.config.ScheduledTask;
+import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -185,9 +193,40 @@ class StorageHealthServiceImplTest {
         assertThat(errResp.reachable()).isFalse();
         assertThat(errResp.probeStatus()).isEqualTo(HealthStatus.OFFLINE);
         assertThat(errResp.sourceHealthStatus()).isEqualTo(HealthStatus.OFFLINE);
+        assertThat(errResp.totalBytes()).isNull();
+        assertThat(errResp.usedBytes()).isNull();
         assertThat(errResp.message()).doesNotContain("internal-secret-detail");
 
         verifyNoInteractions(storageSourceMapper, storageHealthLogMapper);
+    }
+
+    /**
+     * 验证预检时不可达/矛盾结果置空容量字段，可达时的负容量值被钳制为零
+     */
+    @Test
+    void shouldNormalizeCapacityFieldsInTestConnection() {
+        StorageSourceSaveRequest request = new StorageSourceSaveRequest(
+            null, "LOCAL", BASE_PATH, null, null,
+            null, null, null, null, null, null, null, null
+        );
+        StorageConfig tempConfig = buildConfig(null, StorageType.LOCAL);
+        when(storageSourceService.resolveValidatedConfig(request, null)).thenReturn(tempConfig);
+        when(storageAdapterFactory.getAdapter(StorageType.LOCAL)).thenReturn(storageAdapter);
+        when(storageAdapter.probe(tempConfig))
+            .thenReturn(new StorageProbeResult(Boolean.TRUE, HealthStatus.OFFLINE, 12L, 500L, 100L, "conflict"))
+            .thenReturn(StorageProbeResult.online(15L, -100L, -50L, "negative"));
+
+        StorageProbeResponse conflictResp = service.testConnection(request, null);
+        assertThat(conflictResp.sourceId()).isNull();
+        assertThat(conflictResp.reachable()).isFalse();
+        assertThat(conflictResp.probeStatus()).isEqualTo(HealthStatus.OFFLINE);
+        assertThat(conflictResp.totalBytes()).isNull();
+        assertThat(conflictResp.usedBytes()).isNull();
+
+        StorageProbeResponse clampedResp = service.testConnection(request, null);
+        assertThat(clampedResp.reachable()).isTrue();
+        assertThat(clampedResp.totalBytes()).isZero();
+        assertThat(clampedResp.usedBytes()).isZero();
     }
 
     /**
@@ -198,6 +237,7 @@ class StorageHealthServiceImplTest {
         StorageSource source = buildSource(1L, StorageType.LOCAL, HealthStatus.UNVERIFIED, CIPHER_V1, 2000L, 300L);
         StorageConfig config = buildConfig(1L, StorageType.LOCAL);
         when(storageSourceMapper.selectById(1L)).thenReturn(source);
+        when(storageSourceMapper.selectByIdForUpdate(1L)).thenReturn(source);
         when(storageConfigCodec.decryptConfig(1L, StorageType.LOCAL, BASE_PATH, CIPHER_V1)).thenReturn(config);
         when(storageAdapterFactory.getAdapter(StorageType.LOCAL)).thenReturn(storageAdapter);
         when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
@@ -235,6 +275,53 @@ class StorageHealthServiceImplTest {
     }
 
     /**
+     * 验证连续失败阈值边界（1）与高延迟 DEGRADED 后连续失败的状态机流转
+     */
+    @Test
+    void shouldHandleThresholdOneAndDegradedToOfflineTransitions() {
+        SourceProbeProperties singleFailureProps = new SourceProbeProperties();
+        singleFailureProps.setConsecutiveFailureThreshold(1);
+        StorageHealthServiceImpl singleFailureService = new StorageHealthServiceImpl(
+            storageSourceMapper,
+            storageHealthLogMapper,
+            storageSourceService,
+            storageConfigCodec,
+            storageAdapterFactory,
+            singleFailureProps,
+            transactionTemplate
+        );
+
+        StorageSource singleSource = buildSource(21L, StorageType.LOCAL, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
+        StorageConfig singleConfig = buildConfig(21L, StorageType.LOCAL);
+        when(storageSourceMapper.selectById(21L)).thenReturn(singleSource);
+        when(storageSourceMapper.selectByIdForUpdate(21L)).thenReturn(singleSource);
+        when(storageConfigCodec.decryptConfig(21L, StorageType.LOCAL, BASE_PATH, CIPHER_V1)).thenReturn(singleConfig);
+        when(storageAdapterFactory.getAdapter(StorageType.LOCAL)).thenReturn(storageAdapter);
+        when(storageAdapter.probe(singleConfig)).thenReturn(StorageProbeResult.offline(10L, "down"));
+        when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
+
+        StorageProbeResponse immediateOffline = singleFailureService.probeSource(21L);
+        assertThat(immediateOffline.sourceHealthStatus()).isEqualTo(HealthStatus.OFFLINE);
+
+        StorageSource degradedSource = buildSource(22L, StorageType.LOCAL, HealthStatus.DEGRADED, CIPHER_V1, 100L, 10L);
+        StorageConfig degradedConfig = buildConfig(22L, StorageType.LOCAL);
+        when(storageSourceMapper.selectById(22L)).thenReturn(degradedSource);
+        when(storageSourceMapper.selectByIdForUpdate(22L)).thenReturn(degradedSource);
+        when(storageConfigCodec.decryptConfig(22L, StorageType.LOCAL, BASE_PATH, CIPHER_V1)).thenReturn(degradedConfig);
+        when(storageAdapter.probe(degradedConfig)).thenReturn(StorageProbeResult.offline(10L, "down"));
+        when(storageHealthLogMapper.selectRecentBySourceId(22L, 1))
+            .thenReturn(List.of(buildLog(HealthStatus.DEGRADED)));
+
+        StorageProbeResponse stillDegraded = service.probeSource(22L);
+        assertThat(stillDegraded.sourceHealthStatus()).isEqualTo(HealthStatus.DEGRADED);
+
+        when(storageHealthLogMapper.selectRecentBySourceId(22L, 1))
+            .thenReturn(List.of(buildLog(HealthStatus.OFFLINE)));
+        StorageProbeResponse nowOffline = service.probeSource(22L);
+        assertThat(nowOffline.sourceHealthStatus()).isEqualTo(HealthStatus.OFFLINE);
+    }
+
+    /**
      * 验证适配器未上报已用容量时自动回退汇总已纳管文件字节数
      */
     @Test
@@ -242,6 +329,7 @@ class StorageHealthServiceImplTest {
         StorageSource source = buildSource(2L, StorageType.S3, HealthStatus.UNVERIFIED, CIPHER_V1, 5000L, 0L);
         StorageConfig config = buildConfig(2L, StorageType.S3);
         when(storageSourceMapper.selectById(2L)).thenReturn(source);
+        when(storageSourceMapper.selectByIdForUpdate(2L)).thenReturn(source);
         when(storageConfigCodec.decryptConfig(2L, StorageType.S3, BASE_PATH, CIPHER_V1)).thenReturn(config);
         when(storageAdapterFactory.getAdapter(StorageType.S3)).thenReturn(storageAdapter);
         when(storageAdapter.probe(config)).thenReturn(StorageProbeResult.online(30L, 5000L, null, "ok"));
@@ -274,7 +362,8 @@ class StorageHealthServiceImplTest {
         StorageSource before = buildSource(4L, StorageType.S3, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
         StorageSource changed = buildSource(4L, StorageType.S3, HealthStatus.ONLINE, CIPHER_V2, 100L, 10L);
         StorageConfig config = buildConfig(4L, StorageType.S3);
-        when(storageSourceMapper.selectById(4L)).thenReturn(before, changed);
+        when(storageSourceMapper.selectById(4L)).thenReturn(before);
+        when(storageSourceMapper.selectByIdForUpdate(4L)).thenReturn(changed);
         when(storageConfigCodec.decryptConfig(4L, StorageType.S3, BASE_PATH, CIPHER_V1)).thenReturn(config);
         when(storageAdapterFactory.getAdapter(StorageType.S3)).thenReturn(storageAdapter);
         when(storageAdapter.probe(config)).thenReturn(StorageProbeResult.online(10L, 100L, 10L, "ok"));
@@ -282,13 +371,95 @@ class StorageHealthServiceImplTest {
 
         StorageSource stable = buildSource(5L, StorageType.S3, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
         StorageConfig stableConfig = buildConfig(5L, StorageType.S3);
-        when(storageSourceMapper.selectById(5L)).thenReturn(stable, stable);
+        when(storageSourceMapper.selectById(5L)).thenReturn(stable);
+        when(storageSourceMapper.selectByIdForUpdate(5L)).thenReturn(stable);
         when(storageConfigCodec.decryptConfig(5L, StorageType.S3, BASE_PATH, CIPHER_V1)).thenReturn(stableConfig);
         when(storageAdapter.probe(stableConfig)).thenReturn(StorageProbeResult.online(10L, 100L, 10L, "ok"));
         when(storageSourceMapper.update(isNull(), any())).thenReturn(0);
         assertErrorCode(() -> service.probeSource(5L), ErrorCode.CONFLICT);
 
         verify(storageHealthLogMapper, never()).insert(any(StorageHealthLog.class));
+    }
+
+    /**
+     * 验证手动探活在途时定时巡检跳过同源，且并发状态推进、时间戳倒流与停用再启用 ABA 均被拦截
+     *
+     * @throws InterruptedException 线程等待中断异常
+     */
+    @Test
+    void shouldSkipInFlightManualProbeAndRejectStaleOrAbaResults() throws InterruptedException {
+        StorageSource source = buildSource(30L, StorageType.LOCAL, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
+        StorageConfig config = buildConfig(30L, StorageType.LOCAL);
+        CountDownLatch enteredProbe = new CountDownLatch(1);
+        CountDownLatch releaseProbe = new CountDownLatch(1);
+        AtomicReference<Throwable> manualError = new AtomicReference<>();
+        AtomicReference<StorageProbeResponse> manualResult = new AtomicReference<>();
+
+        when(storageSourceMapper.selectById(30L)).thenReturn(source);
+        when(storageSourceMapper.selectByIdForUpdate(30L)).thenReturn(source);
+        when(storageSourceMapper.selectList(any())).thenReturn(List.of(source));
+        when(storageConfigCodec.decryptConfig(30L, StorageType.LOCAL, BASE_PATH, CIPHER_V1)).thenReturn(config);
+        when(storageAdapterFactory.getAdapter(StorageType.LOCAL)).thenReturn(storageAdapter);
+        when(storageAdapter.probe(config)).thenAnswer(invocation -> {
+            enteredProbe.countDown();
+            releaseProbe.await(3, TimeUnit.SECONDS);
+            return StorageProbeResult.online(12L, 100L, 20L, "ok");
+        });
+        when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
+
+        Thread manualThread = new Thread(() -> {
+            try {
+                manualResult.set(service.probeSource(30L));
+            } catch (Throwable ex) {
+                manualError.set(ex);
+            }
+        }, "test-manual-probe");
+        manualThread.start();
+        try {
+            assertThat(enteredProbe.await(3, TimeUnit.SECONDS)).isTrue();
+            int scheduledCount = service.probeAllEnabledSources();
+            assertThat(scheduledCount).isZero();
+        } finally {
+            releaseProbe.countDown();
+            manualThread.join(3000L);
+        }
+        assertThat(manualError.get()).isNull();
+        assertThat(manualResult.get()).isNotNull();
+        verify(storageAdapter, times(1)).probe(config);
+        verify(storageHealthLogMapper, times(1)).insert(any(StorageHealthLog.class));
+
+        Instant baseTime = Instant.now().minusSeconds(10).truncatedTo(ChronoUnit.MICROS);
+        StorageSource snap = buildSource(31L, StorageType.LOCAL, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
+        snap.setLastProbedAt(baseTime);
+        snap.setUpdatedAt(baseTime);
+
+        StorageSource newerProbed = buildSource(31L, StorageType.LOCAL, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
+        newerProbed.setLastProbedAt(baseTime.plusSeconds(5));
+        newerProbed.setUpdatedAt(baseTime.plusSeconds(5));
+
+        StorageSource abaReEnabled = buildSource(31L, StorageType.LOCAL, HealthStatus.UNVERIFIED, CIPHER_V1, 100L, 10L);
+        abaReEnabled.setLastProbedAt(baseTime);
+        abaReEnabled.setUpdatedAt(baseTime.plusSeconds(6));
+
+        StorageSource futureTimestamp = buildSource(31L, StorageType.LOCAL, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
+        futureTimestamp.setLastProbedAt(Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MICROS));
+        futureTimestamp.setUpdatedAt(baseTime);
+
+        StorageConfig staleConfig = buildConfig(31L, StorageType.LOCAL);
+        when(storageSourceMapper.selectById(31L)).thenReturn(snap);
+        when(storageConfigCodec.decryptConfig(31L, StorageType.LOCAL, BASE_PATH, CIPHER_V1)).thenReturn(staleConfig);
+        when(storageAdapter.probe(staleConfig)).thenReturn(StorageProbeResult.offline(10L, "stale"));
+
+        when(storageSourceMapper.selectByIdForUpdate(31L)).thenReturn(newerProbed);
+        assertErrorCode(() -> service.probeSource(31L), ErrorCode.CONFLICT);
+
+        when(storageSourceMapper.selectByIdForUpdate(31L)).thenReturn(abaReEnabled);
+        assertErrorCode(() -> service.probeSource(31L), ErrorCode.CONFLICT);
+
+        when(storageSourceMapper.selectByIdForUpdate(31L)).thenReturn(futureTimestamp);
+        assertErrorCode(() -> service.probeSource(31L), ErrorCode.CONFLICT);
+
+        verify(storageHealthLogMapper, times(1)).insert(any(StorageHealthLog.class));
     }
 
     /**
@@ -302,9 +473,11 @@ class StorageHealthServiceImplTest {
         StorageSource disabledSnapshot = buildSource(12L, StorageType.LOCAL, HealthStatus.DISABLED, CIPHER_V1, 100L, 10L);
         when(storageSourceMapper.selectList(any())).thenReturn(List.of(okSource, badDecrypt, turnedDisabled));
 
-        when(storageSourceMapper.selectById(10L)).thenReturn(okSource, okSource);
+        when(storageSourceMapper.selectById(10L)).thenReturn(okSource);
+        when(storageSourceMapper.selectByIdForUpdate(10L)).thenReturn(okSource);
         when(storageSourceMapper.selectById(11L)).thenReturn(badDecrypt);
-        when(storageSourceMapper.selectById(12L)).thenReturn(turnedDisabled, disabledSnapshot);
+        when(storageSourceMapper.selectById(12L)).thenReturn(turnedDisabled);
+        when(storageSourceMapper.selectByIdForUpdate(12L)).thenReturn(disabledSnapshot);
 
         StorageConfig okConfig = buildConfig(10L, StorageType.LOCAL);
         StorageConfig thirdConfig = buildConfig(12L, StorageType.LOCAL);
@@ -320,6 +493,34 @@ class StorageHealthServiceImplTest {
         int count = service.probeAllEnabledSources();
         assertThat(count).isEqualTo(1);
         verify(storageHealthLogMapper, times(1)).insert(any(StorageHealthLog.class));
+    }
+
+    /**
+     * 验证定时巡检期间检测到线程中断时放弃落库并提前终止本轮巡检
+     */
+    @Test
+    void shouldAbortScheduledSweepAndSkipPersistenceWhenInterrupted() {
+        StorageSource first = buildSource(40L, StorageType.LOCAL, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
+        StorageSource second = buildSource(41L, StorageType.LOCAL, HealthStatus.ONLINE, CIPHER_V1, 100L, 10L);
+        StorageConfig firstConfig = buildConfig(40L, StorageType.LOCAL);
+        when(storageSourceMapper.selectList(any())).thenReturn(List.of(first, second));
+        when(storageSourceMapper.selectById(40L)).thenReturn(first);
+        when(storageConfigCodec.decryptConfig(40L, StorageType.LOCAL, BASE_PATH, CIPHER_V1)).thenReturn(firstConfig);
+        when(storageAdapterFactory.getAdapter(StorageType.LOCAL)).thenReturn(storageAdapter);
+        when(storageAdapter.probe(firstConfig)).thenAnswer(invocation -> {
+            Thread.currentThread().interrupt();
+            return StorageProbeResult.offline(50L, "interrupted");
+        });
+
+        try {
+            int count = service.probeAllEnabledSources();
+            assertThat(count).isZero();
+            verify(storageSourceMapper, never()).selectById(41L);
+            verify(storageSourceMapper, never()).update(any(), any());
+            verify(storageHealthLogMapper, never()).insert(any(StorageHealthLog.class));
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     /**
@@ -353,12 +554,29 @@ class StorageHealthServiceImplTest {
             .withUserConfiguration(TestProbePropertiesConfig.class, StorageHealthSchedulingConfig.class)
             .withBean(StorageHealthService.class, () -> mock(StorageHealthService.class));
 
-        runner.withPropertyValues("mcd.source.probe.enabled=true", "mcd.source.probe.pool-size=2")
+        runner.withPropertyValues(
+                "mcd.source.probe.enabled=true",
+                "mcd.source.probe.pool-size=2",
+                "mcd.source.probe.intervalMs=60000",
+                "mcd.source.probe.initialDelayMs=10000"
+            )
             .run(context -> {
                 assertThat(context).hasNotFailed();
                 assertThat(context).hasSingleBean(StorageHealthSchedulingConfig.class);
                 ThreadPoolTaskScheduler scheduler = context.getBean(ThreadPoolTaskScheduler.class);
                 assertThat(scheduler.getThreadNamePrefix()).isEqualTo("mcd-source-probe-");
+                assertThat(scheduler.getScheduledExecutor()).isNotNull();
+
+                List<FixedDelayTask> fixedDelayTasks = context.getBeansOfType(ScheduledTaskHolder.class).values()
+                    .stream()
+                    .flatMap(holder -> holder.getScheduledTasks().stream())
+                    .map(ScheduledTask::getTask)
+                    .filter(FixedDelayTask.class::isInstance)
+                    .map(FixedDelayTask.class::cast)
+                    .toList();
+                assertThat(fixedDelayTasks).hasSize(1);
+                assertThat(fixedDelayTasks.getFirst().getIntervalDuration()).isEqualTo(Duration.ofMillis(60_000L));
+                assertThat(fixedDelayTasks.getFirst().getInitialDelayDuration()).isEqualTo(Duration.ofMillis(10_000L));
             });
 
         runner.withPropertyValues("mcd.source.probe.enabled=false")

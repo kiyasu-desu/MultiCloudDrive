@@ -3,6 +3,7 @@ package com.multiclouddrive.source;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.multiclouddrive.config.StorageHealthSchedulingConfig;
 import com.multiclouddrive.source.entity.StorageHealthLog;
+import com.multiclouddrive.source.mapper.StorageSourceMapper;
 import com.multiclouddrive.source.service.StorageHealthService;
 import com.multiclouddrive.storage.model.HealthStatus;
 import org.junit.jupiter.api.AfterEach;
@@ -79,6 +80,12 @@ class StorageHealthIntegrationTest {
      */
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    /**
+     * 存储源 Mapper
+     */
+    @Autowired
+    private StorageSourceMapper storageSourceMapper;
 
     /**
      * 存储源健康探活服务
@@ -193,6 +200,37 @@ class StorageHealthIntegrationTest {
         mockMvc.perform(post(SOURCE_TEST_API, sourceId))
             .andExpect(status().isConflict())
             .andExpect(jsonPath("$.code").value(409));
+
+        mockMvc.perform(patch(SOURCE_STATUS_API, sourceId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"enabled\":true}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.healthStatus").value("UNVERIFIED"));
+
+        mockMvc.perform(post(SOURCE_TEST_API, sourceId))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.reachable").value(true))
+            .andExpect(jsonPath("$.data.probeStatus").value("ONLINE"))
+            .andExpect(jsonPath("$.data.sourceHealthStatus").value("ONLINE"));
+    }
+
+    /**
+     * 验证真实 PostgreSQL 上已纳管文件字节汇总 SQL 在零行与多行场景下均准确返回
+     *
+     * @param tempDir JUnit 临时本地存储目录
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldSumManagedFileBytesAccuratelyInPostgreSql(@TempDir Path tempDir) throws Exception {
+        long sourceId = createLocalSource(TEST_NAME_PREFIX + "sum", tempDir);
+        assertThat(storageSourceMapper.sumManagedFileBytes(sourceId)).isZero();
+
+        jdbcTemplate.update(
+            "INSERT INTO file_object (storage_source_id, object_key, file_size) VALUES (?, ?, ?), (?, ?, ?)",
+            sourceId, "obj-1", 1024L,
+            sourceId, "obj-2", 2048L
+        );
+        assertThat(storageSourceMapper.sumManagedFileBytes(sourceId)).isEqualTo(3072L);
     }
 
     /**

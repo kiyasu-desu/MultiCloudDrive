@@ -526,6 +526,50 @@ class StorageSourceServiceImplTest {
             .isInstanceOf(DataIntegrityViolationException.class);
     }
 
+    /**
+     * 验证预检配置解析始终返回 null sourceId，且正确执行 S3/WebDAV 编辑态凭据复用与错误拦截
+     */
+    @Test
+    void shouldResolveValidatedConfigWithNullSourceIdAndCredentialReuse() {
+        StorageConfig createdLocal = service.resolveValidatedConfig(localReq("tmp-local", "data/precheck", 50), null);
+        assertThat(createdLocal.getSourceId()).isNull();
+        assertThat(createdLocal.getSourceType()).isEqualTo(StorageType.LOCAL);
+        assertThat(createdLocal.getBasePath()).isEqualTo(Path.of("data/precheck").toAbsolutePath().normalize().toString());
+
+        StorageSource s3 = buildStoredS3Source(80L);
+        when(storageSourceMapper.selectById(80L)).thenReturn(s3);
+        StorageConfig s3Reused = service.resolveValidatedConfig(
+            s3Req("MinIO", "S3", "/archive", null, 2048L, "http://localhost:9000", null, null),
+            80L
+        );
+        assertThat(s3Reused.getSourceId()).isNull();
+        assertThat(s3Reused.getAccessKey()).isEqualTo("AKIA1234567890");
+        assertThat(s3Reused.getSecretKey()).isEqualTo("origin-secret-key");
+        assertThat(s3Reused.getQuotaBytes()).isEqualTo(2048L);
+
+        assertErrorCode(
+            () -> service.resolveValidatedConfig(
+                s3Req("MinIO", "S3", "/archive", null, 2048L, "http://localhost:9000", "NEW-AK", null),
+                80L
+            ),
+            ErrorCode.BAD_REQUEST
+        );
+        assertErrorCode(() -> service.resolveValidatedConfig(localReq("bad", "data", 50), 80L), ErrorCode.BAD_REQUEST);
+
+        StorageSource dav = buildStoredWebDavSource(81L, "dav-user", "dav-pass", 0L, null);
+        when(storageSourceMapper.selectById(81L)).thenReturn(dav);
+        StorageConfig davReused = service.resolveValidatedConfig(
+            davReq("WebDAV", "http://localhost:5244/dav", "dav-user", ""),
+            81L
+        );
+        assertThat(davReused.getSourceId()).isNull();
+        assertThat(davReused.getUsername()).isEqualTo("dav-user");
+        assertThat(davReused.getPassword()).isEqualTo("dav-pass");
+
+        when(storageSourceMapper.selectById(404L)).thenReturn(null);
+        assertErrorCode(() -> service.resolveValidatedConfig(localReq("missing", "data", 50), 404L), ErrorCode.NOT_FOUND);
+    }
+
     private void stubInsertId(Long id) {
         doAnswer(inv -> {
             ((StorageSource) inv.getArgument(0)).setId(id);
