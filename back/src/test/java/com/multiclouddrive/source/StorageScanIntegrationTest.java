@@ -226,6 +226,106 @@ class StorageScanIntegrationTest {
             .andExpect(jsonPath("$.code").value(404));
     }
 
+    /**
+     * 验证真实 PostgreSQL 下单条文件因超长逻辑路径回滚时不残留孤儿空目录，且后续条目继续成功
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc 或文件操作异常
+     */
+    @Test
+    void shouldRollbackSingleEntryWithoutLeavingOrphanDirAndContinueBatch(@TempDir Path tempDir) throws Exception {
+        long parentId = 0L;
+        String currentPath = "";
+        for (int i = 0; i < 10; i++) {
+            String seg = (i == 0 ? "scan-it-deep-" : "d" + i + "-") + "x".repeat(i == 0 ? 189 : 199);
+            currentPath = currentPath + "/" + seg;
+            jdbcTemplate.update(
+                "INSERT INTO virtual_node (parent_id, node_type, name, logical_path, status) "
+                    + "VALUES (?, 'DIR', ?, ?, 'ACTIVE')",
+                parentId, seg, currentPath
+            );
+            parentId = jdbcTemplate.queryForObject(
+                "SELECT id FROM virtual_node WHERE logical_path = ? AND status = 'ACTIVE'",
+                Long.class, currentPath
+            );
+        }
+        // currentPath 长度 2030：ok.txt 总长 2037 <= 2048；orphan-dir/exceeds-limit-filename.txt 总长 2068 > 2048
+        assertThat(currentPath.length()).isEqualTo(2030);
+
+        Path orphanDir = tempDir.resolve("orphan-dir");
+        Files.createDirectories(orphanDir);
+        Files.writeString(orphanDir.resolve("exceeds-limit-filename.txt"), "too-deep", StandardCharsets.UTF_8);
+        Files.writeString(tempDir.resolve("ok.txt"), "valid", StandardCharsets.UTF_8);
+
+        long sourceId = createLocalSource(TEST_NAME_PREFIX + "rollback-it", tempDir);
+        String body = objectMapper.writeValueAsString(Map.of("targetParentId", parentId));
+
+        mockMvc.perform(post(SOURCE_SCAN_API, sourceId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.scannedTotal").value(2))
+            .andExpect(jsonPath("$.data.importedFiles").value(1))
+            .andExpect(jsonPath("$.data.createdDirectories").value(0))
+            .andExpect(jsonPath("$.data.failedCount").value(1));
+
+        Integer orphanCount = jdbcTemplate.queryForObject(
+            "SELECT COUNT(1) FROM virtual_node WHERE parent_id = ? AND name = 'orphan-dir'",
+            Integer.class, parentId
+        );
+        Integer okCount = jdbcTemplate.queryForObject(
+            "SELECT COUNT(1) FROM virtual_node WHERE parent_id = ? AND name = 'ok.txt' AND status = 'ACTIVE'",
+            Integer.class, parentId
+        );
+        assertThat(orphanCount).isZero();
+        assertThat(okCount).isEqualTo(1);
+    }
+
+    /**
+     * 验证 prefix 扫描按目录边界隔离兄弟目录与兄弟文件
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc 或文件操作异常
+     */
+    @Test
+    void shouldIsolateSiblingDirectoriesAndFilesByPrefix(@TempDir Path tempDir) throws Exception {
+        Files.createDirectories(tempDir.resolve("sub-2025"));
+        Files.writeString(tempDir.resolve("sub-2025/ignore.txt"), "sibling-dir", StandardCharsets.UTF_8);
+        Files.writeString(tempDir.resolve("sub.txt"), "sibling-file", StandardCharsets.UTF_8);
+
+        long sourceId = createLocalSource(TEST_NAME_PREFIX + "prefix-boundary", tempDir);
+        String body = objectMapper.writeValueAsString(Map.of("prefix", "sub"));
+
+        mockMvc.perform(post(SOURCE_SCAN_API, sourceId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.scannedTotal").value(0))
+            .andExpect(jsonPath("$.data.importedFiles").value(0));
+
+        Files.createDirectories(tempDir.resolve("sub"));
+        Files.writeString(tempDir.resolve("sub/keep.txt"), "inside-prefix", StandardCharsets.UTF_8);
+
+        mockMvc.perform(post(SOURCE_SCAN_API, sourceId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(body))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.scannedTotal").value(1))
+            .andExpect(jsonPath("$.data.importedFiles").value(1));
+
+        Integer keptCount = jdbcTemplate.queryForObject(
+            "SELECT COUNT(1) FROM file_object WHERE storage_source_id = ? AND object_key = 'sub/keep.txt'",
+            Integer.class, sourceId
+        );
+        Integer totalManaged = jdbcTemplate.queryForObject(
+            "SELECT COUNT(1) FROM file_object WHERE storage_source_id = ?",
+            Integer.class, sourceId
+        );
+        assertThat(keptCount).isEqualTo(1);
+        assertThat(totalManaged).isEqualTo(1);
+    }
+
     private long createLocalSource(String name, Path dir) throws Exception {
         String body = objectMapper.writeValueAsString(Map.of(
             "name", name,
