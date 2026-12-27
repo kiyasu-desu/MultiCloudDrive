@@ -176,7 +176,7 @@ public class StorageSourceServiceImpl implements StorageSourceService {
         if (request == null) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请求体不能为空");
         }
-        StorageSource existing = requireSource(id);
+        StorageSource existing = requireSourceForUpdate(id);
         assertSourceTypeUnchanged(request.sourceType(), existing.getSourceType());
         String name = normalizeAndValidateName(request.name());
         validateWeightAndQuota(request.priorityWeight(), request.quotaBytes());
@@ -356,6 +356,17 @@ public class StorageSourceServiceImpl implements StorageSourceService {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "存储源 ID 非法");
         }
         StorageSource source = storageSourceMapper.selectById(id);
+        if (source == null) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "存储源不存在");
+        }
+        return source;
+    }
+
+    private StorageSource requireSourceForUpdate(Long id) {
+        if (id == null || id < MIN_VALID_ID) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "存储源 ID 非法");
+        }
+        StorageSource source = storageSourceMapper.selectByIdForUpdate(id);
         if (source == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "存储源不存在");
         }
