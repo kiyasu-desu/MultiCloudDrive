@@ -31,7 +31,7 @@ public interface StorageSourceMapper extends BaseMapper<StorageSource> {
     long sumManagedFileBytes(@Param("storageSourceId") Long storageSourceId);
 
     /**
-     * 加行级排他锁查询指定存储源，供探活落库短事务内串行化状态机判定使用
+     * 加行级排他锁查询指定存储源，供更新、探活及存量扫描短事务串行化校验使用
      *
      * @param id 存储源主键 ID
      * @return 存储源实体，不存在时返回 {@code null}

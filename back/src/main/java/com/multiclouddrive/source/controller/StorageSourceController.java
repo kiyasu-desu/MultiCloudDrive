@@ -2,9 +2,12 @@ package com.multiclouddrive.source.controller;
 
 import com.multiclouddrive.common.api.ApiResponse;
 import com.multiclouddrive.source.dto.StorageProbeResponse;
+import com.multiclouddrive.source.dto.StorageScanRequest;
+import com.multiclouddrive.source.dto.StorageScanResponse;
 import com.multiclouddrive.source.dto.StorageSourceResponse;
 import com.multiclouddrive.source.dto.StorageSourceSaveRequest;
 import com.multiclouddrive.source.service.StorageHealthService;
+import com.multiclouddrive.source.service.StorageScanService;
 import com.multiclouddrive.source.service.StorageSourceService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Min;
@@ -40,6 +43,11 @@ public class StorageSourceController {
      * 存储源健康探活服务
      */
     private final StorageHealthService storageHealthService;
+
+    /**
+     * 存量物理文件扫描纳管服务
+     */
+    private final StorageScanService storageScanService;
 
     /**
      * 查询全部异构存储源脱敏列表
@@ -137,6 +145,21 @@ public class StorageSourceController {
     @PostMapping("/{id}/test")
     public ApiResponse<StorageProbeResponse> probeSource(@PathVariable Long id) {
         return ApiResponse.ok(storageHealthService.probeSource(id));
+    }
+
+    /**
+     * 触发指定存储源存量物理文件幂等扫描纳管（请求体可选）
+     *
+     * @param id      存储源 ID
+     * @param request 可选扫描参数（为空时默认扫描根目录并采用自动重命名策略）
+     * @return 扫描结果汇总报告
+     */
+    @PostMapping("/{id}/scan")
+    public ApiResponse<StorageScanResponse> scanSource(
+        @PathVariable Long id,
+        @Valid @RequestBody(required = false) StorageScanRequest request
+    ) {
+        return ApiResponse.ok(storageScanService.scanSource(id, request));
     }
 
     /**

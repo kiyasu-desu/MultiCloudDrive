@@ -170,7 +170,7 @@ class StorageSourceServiceImplTest {
     @Test
     void shouldKeepCredentialsAndStatusOrResetWhenEndpointChanged() {
         StorageSource s3 = buildStoredS3Source(2L);
-        when(storageSourceMapper.selectById(2L)).thenReturn(s3);
+        when(storageSourceMapper.selectByIdForUpdate(2L)).thenReturn(s3);
         when(storageSourceMapper.selectCount(any())).thenReturn(0L);
         when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
 
@@ -201,11 +201,11 @@ class StorageSourceServiceImplTest {
      */
     @Test
     void shouldHandleTypeChangeAndWebDavPasswordRetention() {
-        when(storageSourceMapper.selectById(4L)).thenReturn(buildStoredS3Source(4L));
+        when(storageSourceMapper.selectByIdForUpdate(4L)).thenReturn(buildStoredS3Source(4L));
         assertErrorCode(() -> service.updateSource(4L, localReq("s3", "data", 50)), ErrorCode.BAD_REQUEST);
 
         StorageSource dav = buildStoredWebDavSource(5L, "old-user", "old-pass", 0L, null);
-        when(storageSourceMapper.selectById(5L)).thenReturn(dav);
+        when(storageSourceMapper.selectByIdForUpdate(5L)).thenReturn(dav);
         when(storageSourceMapper.selectCount(any())).thenReturn(0L);
         when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
 
@@ -251,7 +251,7 @@ class StorageSourceServiceImplTest {
         when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
 
         StorageSource s3 = buildStoredS3Source(11L);
-        when(storageSourceMapper.selectById(11L)).thenReturn(s3);
+        when(storageSourceMapper.selectByIdForUpdate(11L)).thenReturn(s3);
         when(storageSourceMapper.countFileObjects(11L)).thenReturn(3L);
         assertErrorCode(
             () -> service.updateSource(11L, s3Req("MinIO", "S3", "/moved", 80, 1024L, "http://localhost:9000", null, null)),
@@ -271,7 +271,7 @@ class StorageSourceServiceImplTest {
         assertThat(s3Migrated.endpoint()).isEqualTo("https://minio.internal:9443");
 
         StorageSource dav = buildStoredWebDavSource(12L, "user", "pass", 0L, null);
-        when(storageSourceMapper.selectById(12L)).thenReturn(dav);
+        when(storageSourceMapper.selectByIdForUpdate(12L)).thenReturn(dav);
         when(storageSourceMapper.countFileObjects(12L)).thenReturn(1L);
         assertErrorCode(
             () -> service.updateSource(12L, davReq("WebDAV", "http://localhost:5244/other", "user", null)),
@@ -301,7 +301,7 @@ class StorageSourceServiceImplTest {
         local.setHealthStatus(HealthStatus.ONLINE);
         local.setEncryptedConfig(storageConfigCodec.encryptConfig(StorageConfig.builder()
             .sourceId(13L).sourceType(StorageType.LOCAL).basePath(local.getBasePath()).build()));
-        when(storageSourceMapper.selectById(13L)).thenReturn(local);
+        when(storageSourceMapper.selectByIdForUpdate(13L)).thenReturn(local);
         when(storageSourceMapper.countFileObjects(13L)).thenReturn(1L);
         assertErrorCode(() -> service.updateSource(13L, localReq("Local", "data/other", 50)), ErrorCode.CONFLICT);
     }
@@ -329,7 +329,7 @@ class StorageSourceServiceImplTest {
     void shouldSkipCapacityAndHealthColumnsOnMetadataOnlyUpdateAndResetUsedBytesOnLocationChange() {
         StorageSource s3 = buildStoredS3Source(70L);
         s3.setUsedBytes(256L);
-        when(storageSourceMapper.selectById(70L)).thenReturn(s3);
+        when(storageSourceMapper.selectByIdForUpdate(70L)).thenReturn(s3);
         when(storageSourceMapper.selectCount(any())).thenReturn(0L);
         when(storageSourceMapper.countFileObjects(70L)).thenReturn(0L);
         when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
@@ -406,7 +406,7 @@ class StorageSourceServiceImplTest {
 
         StorageSource disabledS3 = buildStoredS3Source(30L);
         disabledS3.setHealthStatus(HealthStatus.DISABLED);
-        when(storageSourceMapper.selectById(30L)).thenReturn(disabledS3);
+        when(storageSourceMapper.selectByIdForUpdate(30L)).thenReturn(disabledS3);
 
         StorageSourceResponse updatedDisabled = service.updateSource(
             30L,
@@ -422,7 +422,7 @@ class StorageSourceServiceImplTest {
         StorageSource probedDav = buildStoredWebDavSource(
             31L, "user", "pass", 999999L, Instant.now()
         );
-        when(storageSourceMapper.selectById(31L)).thenReturn(probedDav);
+        when(storageSourceMapper.selectByIdForUpdate(31L)).thenReturn(probedDav);
         StorageSourceResponse updatedDav = service.updateSource(
             31L,
             new StorageSourceSaveRequest(
@@ -443,6 +443,7 @@ class StorageSourceServiceImplTest {
 
         StorageSource s3 = buildStoredS3Source(40L);
         when(storageSourceMapper.selectById(40L)).thenReturn(s3);
+        when(storageSourceMapper.selectByIdForUpdate(40L)).thenReturn(s3);
         when(storageSourceMapper.update(isNull(), any())).thenReturn(0);
         when(storageSourceMapper.countFileObjects(40L)).thenReturn(0L);
         when(storageSourceMapper.deleteById(40L)).thenReturn(0);
@@ -481,7 +482,7 @@ class StorageSourceServiceImplTest {
         when(storageSourceMapper.update(isNull(), any())).thenReturn(1);
 
         StorageSource s3 = buildStoredS3Source(50L);
-        when(storageSourceMapper.selectById(50L)).thenReturn(s3);
+        when(storageSourceMapper.selectByIdForUpdate(50L)).thenReturn(s3);
         assertErrorCode(
             () -> service.updateSource(50L, s3Req("MinIO", "S3", "/archive", 80, 1024L, "http://localhost:9000", "NEW-AK", null)),
             ErrorCode.BAD_REQUEST
@@ -491,7 +492,7 @@ class StorageSourceServiceImplTest {
             .isEqualTo("NEW-SK");
 
         StorageSource anonymousDav = buildStoredWebDavSource(51L, null, null, 0L, null);
-        when(storageSourceMapper.selectById(51L)).thenReturn(anonymousDav);
+        when(storageSourceMapper.selectByIdForUpdate(51L)).thenReturn(anonymousDav);
         assertThatThrownBy(() -> service.updateSource(51L, davReq("WebDAV", "http://localhost:5244/dav", "new-user", null)))
             .isInstanceOf(BusinessException.class)
             .satisfies(ex -> {
