@@ -219,8 +219,8 @@ public class WebDavStorageAdapter implements StorageAdapter {
             sardine = clientFactory.create(config, endpointUri, storageProperties.getReadTimeoutMs());
 
             sardine.list(baseUrl, DEPTH_ZERO);
-            long latencyMs = elapsedMillis(startNanos);
             Long[] quota = fetchQuota(sardine, baseUrl, config.getQuotaBytes());
+            long latencyMs = elapsedMillis(startNanos);
             return StorageProbeResult.reachable(
                 latencyMs,
                 storageProperties.getDegradedLatencyThresholdMs(),

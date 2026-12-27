@@ -1,6 +1,5 @@
 package com.multiclouddrive;
 
-import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
@@ -12,7 +11,6 @@ import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
  * {@code /api/v1/ai/**} 与 {@code /dav/**} 等路由前缀。
  */
 @SpringBootApplication
-@MapperScan("com.multiclouddrive.**.mapper")
 @ConfigurationPropertiesScan("com.multiclouddrive.config")
 public class MultiCloudDriveApplication {
 
