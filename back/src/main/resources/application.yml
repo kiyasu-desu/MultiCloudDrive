@@ -39,3 +39,12 @@ mcd:
     read-timeout-ms: 15000
     write-timeout-ms: 30000
     degraded-latency-threshold-ms: 1500
+  source:
+    probe:
+      enabled: true
+      interval-ms: 300000
+      initial-delay-ms: 30000
+      consecutive-failure-threshold: 2
+      default-log-limit: 20
+      max-log-limit: 100
+      pool-size: 1
