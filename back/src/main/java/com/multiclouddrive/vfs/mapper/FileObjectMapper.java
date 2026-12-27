@@ -6,6 +6,7 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -15,13 +16,24 @@ import java.util.List;
 public interface FileObjectMapper extends BaseMapper<FileObject> {
 
     /**
-     * 查询指定存储源下已纳管的全部对象键列表
+     * 按对象键批次查询指定存储源下已纳管的对象键列表（命中 {@code uk_file_obj_source_key} 唯一索引）
      *
      * @param storageSourceId 存储源 ID
-     * @return 已纳管对象键列表
+     * @param objectKeys      待检查的候选对象键集合（调用方须确保非空）
+     * @return 已存在于数据库中的对象键列表
      */
-    @Select("SELECT object_key FROM file_object WHERE storage_source_id = #{storageSourceId}")
-    List<String> selectObjectKeysByStorageSourceId(@Param("storageSourceId") Long storageSourceId);
+    @Select("<script>"
+        + "SELECT object_key FROM file_object "
+        + "WHERE storage_source_id = #{storageSourceId} "
+        + "AND object_key IN "
+        + "<foreach collection='objectKeys' item='key' open='(' separator=',' close=')'>"
+        + "#{key}"
+        + "</foreach>"
+        + "</script>")
+    List<String> selectExistingObjectKeys(
+        @Param("storageSourceId") Long storageSourceId,
+        @Param("objectKeys") Collection<String> objectKeys
+    );
 
     /**
      * 汇总指定存储源下所有物理文件对象的总字节大小

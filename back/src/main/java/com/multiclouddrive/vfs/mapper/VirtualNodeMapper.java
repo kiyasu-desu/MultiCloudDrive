@@ -34,4 +34,15 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
      */
     @Select("SELECT name FROM virtual_node WHERE parent_id = #{parentId} AND status = 'ACTIVE'")
     List<String> selectActiveNamesByParentId(@Param("parentId") Long parentId);
+
+    /**
+     * 加行级共享锁查询指定虚拟节点，供存量扫描短事务校验目标父目录实时路径与状态使用
+     *
+     * @param id 虚拟节点主键 ID
+     * @return 虚拟节点实体，不存在时返回 {@code null}
+     */
+    @Select("SELECT id, parent_id, node_type, name, logical_path, file_object_id, status, "
+        + "original_parent_id, deleted_at, created_at, updated_at "
+        + "FROM virtual_node WHERE id = #{id} FOR SHARE")
+    VirtualNode selectByIdForShare(@Param("id") Long id);
 }

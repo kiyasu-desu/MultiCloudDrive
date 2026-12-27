@@ -99,14 +99,29 @@ public class StorageScanServiceImpl implements StorageScanService {
     private static final int MAX_WARNINGS = 50;
 
     /**
+     * 超长路径段告警预览截断长度
+     */
+    private static final int MAX_WARNING_SEGMENT_PREVIEW_LENGTH = 32;
+
+    /**
      * 自动重命名最大递增尝试次数
      */
     private static final int MAX_RENAME_ATTEMPTS = 10_000;
 
     /**
-     * 单条入库遇到并发同名冲突时的最大重试次数
+     * 单条入库遇到并发 {@code 23505} 唯一键冲突时的最小重试次数
      */
-    private static final int MAX_UNIQUE_RETRY = 1;
+    private static final int MIN_UNIQUE_RETRY = 3;
+
+    /**
+     * 单条入库遇到并发 {@code 23505} 唯一键冲突时的最大重试上限
+     */
+    private static final int MAX_UNIQUE_RETRY = 10;
+
+    /**
+     * 已有对象键分批查询的批次大小
+     */
+    private static final int EXISTING_KEY_BATCH_SIZE = 500;
 
     /**
      * 重映射目录缓存初始容量
@@ -117,6 +132,16 @@ public class StorageScanServiceImpl implements StorageScanService {
      * 纳秒转毫秒换算因子
      */
     private static final long NANOS_PER_MILLISECOND = 1_000_000L;
+
+    /**
+     * MIME 类型参数分隔符
+     */
+    private static final char MIME_PARAM_DELIMITER = ';';
+
+    /**
+     * Windows 路径分隔符
+     */
+    private static final char WINDOWS_SEPARATOR = '\\';
 
     /**
      * 标准正斜杠分隔符
@@ -207,6 +232,8 @@ public class StorageScanServiceImpl implements StorageScanService {
         long startNanos = System.nanoTime();
         validateSourceId(sourceId);
         StorageScanRequest effectiveRequest = request != null ? request : new StorageScanRequest(null, null, null);
+        validateScanPrefixLength(effectiveRequest.prefix());
+        boolean directoryPrefixOnly = isDirectoryPrefixOnly(effectiveRequest.prefix());
         String prefix = normalizeScanPrefix(effectiveRequest.prefix());
         long targetParentId = effectiveRequest.effectiveTargetParentId();
         validateTargetParentId(targetParentId);
@@ -216,7 +243,7 @@ public class StorageScanServiceImpl implements StorageScanService {
             throw new BusinessException(ErrorCode.CONFLICT, "该存储源正在执行存量扫描，请稍后重试");
         }
         try {
-            return executeScan(sourceId, prefix, targetParentId, strategy, startNanos);
+            return executeScan(sourceId, prefix, directoryPrefixOnly, targetParentId, strategy, startNanos);
         } finally {
             inFlightScans.remove(sourceId);
         }
@@ -225,12 +252,13 @@ public class StorageScanServiceImpl implements StorageScanService {
     private StorageScanResponse executeScan(
         Long sourceId,
         String prefix,
+        boolean directoryPrefixOnly,
         long targetParentId,
         ConflictStrategy strategy,
         long startNanos
     ) {
         StorageSource source = requireActiveSource(sourceId);
-        String targetParentPath = resolveAndValidateTargetParentPath(targetParentId);
+        validateTargetParentExists(targetParentId);
         ScanSnapshot snapshot = new ScanSnapshot(
             sourceId,
             source.getSourceType(),
@@ -244,16 +272,17 @@ public class StorageScanServiceImpl implements StorageScanService {
             snapshot.encryptedConfig()
         );
         StorageAdapter adapter = storageAdapterFactory.getAdapter(snapshot.sourceType());
-        List<RemoteEntry> entries = listRemoteEntries(adapter, config, prefix);
+        List<RemoteEntry> entries = listRemoteEntries(adapter, config, prefix, directoryPrefixOnly);
 
-        Set<String> existingKeys = new HashSet<>(fileObjectMapper.selectObjectKeysByStorageSourceId(sourceId));
-        ScanContext context = new ScanContext(snapshot, targetParentId, targetParentPath, strategy, existingKeys);
-
-        for (RemoteEntry entry : entries) {
-            processEntry(entry, context);
-        }
-        if (context.importedFiles > 0) {
-            refreshUsedBytesIfNeeded(snapshot);
+        ScanContext context = new ScanContext(snapshot, targetParentId, strategy);
+        boolean aborted = true;
+        try {
+            processEntriesInBatches(entries, context);
+            aborted = false;
+        } finally {
+            if (context.importedFiles > 0) {
+                refreshUsedBytesOnExit(snapshot, aborted);
+            }
         }
 
         long durationMs = elapsedMillis(startNanos);
@@ -274,30 +303,88 @@ public class StorageScanServiceImpl implements StorageScanService {
         );
     }
 
-    private List<RemoteEntry> listRemoteEntries(StorageAdapter adapter, StorageConfig config, String prefix) {
+    private List<RemoteEntry> listRemoteEntries(
+        StorageAdapter adapter,
+        StorageConfig config,
+        String prefix,
+        boolean directoryPrefixOnly
+    ) {
         List<RemoteEntry> listed = adapter.listObjects(config, prefix);
-        return listed == null ? List.of() : listed;
+        if (listed == null || listed.isEmpty()) {
+            return List.of();
+        }
+        if (prefix.isEmpty()) {
+            return listed;
+        }
+        List<RemoteEntry> filtered = new ArrayList<>(listed.size());
+        for (RemoteEntry entry : listed) {
+            if (matchesScanPrefix(entry, prefix, directoryPrefixOnly)) {
+                filtered.add(entry);
+            }
+        }
+        return filtered;
     }
 
-    private void processEntry(RemoteEntry entry, ScanContext context) {
+    private boolean matchesScanPrefix(RemoteEntry entry, String prefix, boolean directoryPrefixOnly) {
         if (entry == null) {
-            context.recordFailure("远端返回空文件条目，已跳过");
-            return;
+            return true;
         }
-        String normalizedKey = normalizeAndValidateEntryKey(entry.objectKey(), context);
-        if (normalizedKey == null) {
-            return;
+        String normalizedKey;
+        try {
+            normalizedKey = StoragePathUtils.normalizeRelativeKey(entry.objectKey());
+        } catch (StorageException ex) {
+            // 保留异常条目交由后续流程显式计入失败告警，避免静默吞没
+            return true;
         }
-        if (context.existingKeys.contains(normalizedKey)) {
-            context.skippedExisting++;
-            return;
+        String dirBoundary = prefix + ROOT_PATH;
+        if (directoryPrefixOnly) {
+            return normalizedKey.startsWith(dirBoundary);
         }
-        long fileSize = entry.fileSize() == null ? ZERO_BYTES : Math.max(ZERO_BYTES, entry.fileSize());
-        String[] segments = normalizedKey.split(ROOT_PATH);
-        String fileName = segments[segments.length - 1];
-        String mimeType = resolveMimeType(fileName, entry.mimeType());
+        return normalizedKey.equals(prefix) || normalizedKey.startsWith(dirBoundary);
+    }
 
-        importWithUniqueRetry(normalizedKey, segments, fileSize, mimeType, context);
+    private void processEntriesInBatches(List<RemoteEntry> entries, ScanContext context) {
+        int total = entries.size();
+        for (int start = 0; start < total; start += EXISTING_KEY_BATCH_SIZE) {
+            int end = Math.min(start + EXISTING_KEY_BATCH_SIZE, total);
+            List<PreparedEntry> batch = new ArrayList<>(end - start);
+            Set<String> candidateKeys = new HashSet<>(end - start);
+            for (int i = start; i < end; i++) {
+                PreparedEntry prepared = prepareEntry(entries.get(i));
+                batch.add(prepared);
+                if (prepared.normalizedKey() != null) {
+                    candidateKeys.add(prepared.normalizedKey());
+                }
+            }
+            Set<String> batchExistingKeys = queryExistingKeys(context.snapshot.sourceId(), candidateKeys);
+            for (PreparedEntry item : batch) {
+                if (item.normalizedKey() == null) {
+                    context.recordFailure(item.failureMessage());
+                    continue;
+                }
+                if (batchExistingKeys.contains(item.normalizedKey())) {
+                    context.skippedExisting++;
+                    continue;
+                }
+                RemoteEntry entry = item.entry();
+                long fileSize = entry.fileSize() == null ? ZERO_BYTES : Math.max(ZERO_BYTES, entry.fileSize());
+                String[] segments = item.normalizedKey().split(ROOT_PATH);
+                String fileName = segments[segments.length - 1];
+                String mimeType = resolveMimeType(fileName, entry.mimeType());
+                importWithUniqueRetry(item.normalizedKey(), segments, fileSize, mimeType, batchExistingKeys, context);
+            }
+        }
+    }
+
+    private Set<String> queryExistingKeys(Long sourceId, Set<String> candidateKeys) {
+        if (candidateKeys.isEmpty()) {
+            return new HashSet<>();
+        }
+        List<String> existing = fileObjectMapper.selectExistingObjectKeys(sourceId, candidateKeys);
+        if (existing == null || existing.isEmpty()) {
+            return new HashSet<>();
+        }
+        return new HashSet<>(existing);
     }
 
     private void importWithUniqueRetry(
@@ -305,18 +392,22 @@ public class StorageScanServiceImpl implements StorageScanService {
         String[] segments,
         long fileSize,
         String mimeType,
+        Set<String> batchExistingKeys,
         ScanContext context
     ) {
-        int maxAttempts = context.strategy == ConflictStrategy.AUTO_RENAME ? MAX_UNIQUE_RETRY + 1 : 1;
+        int retries = Math.clamp(segments.length, MIN_UNIQUE_RETRY, MAX_UNIQUE_RETRY);
+        int maxAttempts = retries + 1;
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
                 EntryOutcome outcome = transactionTemplate.execute(
                     status -> importEntryInTransaction(status, objectKey, segments, fileSize, mimeType, context)
                 );
-                applyOutcome(outcome, objectKey, fileSize, context);
+                applyOutcome(outcome, objectKey, fileSize, batchExistingKeys, context);
                 return;
             } catch (DataIntegrityViolationException ex) {
-                boolean retry = handleIntegrityViolation(ex, objectKey, attempt, maxAttempts, context);
+                boolean retry = handleIntegrityViolation(
+                    ex, objectKey, attempt, maxAttempts, batchExistingKeys, context
+                );
                 if (!retry) {
                     return;
                 }
@@ -333,10 +424,9 @@ public class StorageScanServiceImpl implements StorageScanService {
         ScanContext context
     ) {
         verifySourceSnapshotForUpdate(context.snapshot);
-        verifyTargetParentStillActive(context.targetParentId);
+        String currentParentPath = verifyAndLockTargetParentPath(context.targetParentId);
 
         long currentParentId = context.targetParentId;
-        String currentParentPath = context.targetParentPath;
         int createdDirs = 0;
         Map<String, Long> localRemappedDirs = new HashMap<>(INITIAL_REMAPPED_DIR_CAPACITY);
 
@@ -387,7 +477,7 @@ public class StorageScanServiceImpl implements StorageScanService {
             if (context.strategy == ConflictStrategy.SKIP) {
                 return DirResolution.abort(OutcomeStatus.SKIPPED_CONFLICT, "目录段与既有文件重名已跳过: " + segment);
             }
-            VirtualNode cachedDir = findActiveCachedDir(context.remappedDirs.get(cacheKey));
+            VirtualNode cachedDir = findActiveCachedDir(context.remappedDirs.get(cacheKey), parentId);
             if (cachedDir != null) {
                 return DirResolution.reused(cachedDir);
             }
@@ -412,15 +502,16 @@ public class StorageScanServiceImpl implements StorageScanService {
         return DirResolution.created(created);
     }
 
-    private VirtualNode findActiveCachedDir(Long cachedId) {
+    private VirtualNode findActiveCachedDir(Long cachedId, long expectedParentId) {
         if (cachedId == null) {
             return null;
         }
         VirtualNode node = virtualNodeMapper.selectById(cachedId);
-        boolean activeDir = node != null
+        boolean activeDirUnderParent = node != null
             && node.getStatus() == VirtualNodeStatus.ACTIVE
-            && node.getNodeType() == VirtualNodeType.DIR;
-        return activeDir ? node : null;
+            && node.getNodeType() == VirtualNodeType.DIR
+            && Objects.equals(node.getParentId(), expectedParentId);
+        return activeDirUnderParent ? node : null;
     }
 
     private NameResolution resolveFileNameAndPath(
@@ -451,20 +542,39 @@ public class StorageScanServiceImpl implements StorageScanService {
         Set<String> existingNames = new HashSet<>(virtualNodeMapper.selectActiveNamesByParentId(parentId));
         NameParts parts = splitNameParts(originalName, preserveExtension);
         for (int index = 1; index <= MAX_RENAME_ATTEMPTS; index++) {
-            String suffix = " (" + index + ")" + parts.extension();
-            int maxStemLength = MAX_NODE_NAME_LENGTH - suffix.length();
-            if (maxStemLength <= 0) {
+            String candidate = buildRenameCandidate(originalName, parts, index);
+            if (candidate == null) {
                 return null;
             }
-            String stem = parts.stem().length() > maxStemLength
-                ? parts.stem().substring(0, maxStemLength)
-                : parts.stem();
-            String candidate = stem + suffix;
             if (!existingNames.contains(candidate)) {
                 return candidate;
             }
         }
         return null;
+    }
+
+    private String buildRenameCandidate(String originalName, NameParts parts, int index) {
+        String suffix = " (" + index + ")" + parts.extension();
+        int maxStemLength = MAX_NODE_NAME_LENGTH - suffix.length();
+        if (maxStemLength > 0) {
+            String stem = parts.stem().length() > maxStemLength
+                ? parts.stem().substring(0, maxStemLength)
+                : parts.stem();
+            return stem + suffix;
+        }
+        if (parts.extension().isEmpty()) {
+            return null;
+        }
+        // 点号极靠前的超长“伪扩展名”合法文件名回退为按整体名称截断拼接序号
+        String plainSuffix = " (" + index + ")";
+        int maxWholeLength = MAX_NODE_NAME_LENGTH - plainSuffix.length();
+        if (maxWholeLength <= 0) {
+            return null;
+        }
+        String base = originalName.length() > maxWholeLength
+            ? originalName.substring(0, maxWholeLength)
+            : originalName;
+        return base + plainSuffix;
     }
 
     private NameParts splitNameParts(String name, boolean preserveExtension) {
@@ -484,24 +594,29 @@ public class StorageScanServiceImpl implements StorageScanService {
         String objectKey,
         int attempt,
         int maxAttempts,
+        Set<String> batchExistingKeys,
         ScanContext context
     ) {
         if (!SqlStateUtils.isUniqueViolation(ex)) {
             context.recordFailure("单条入库触发约束异常，已跳过: " + objectKey);
-            log.warn("存量扫描单条约束异常: sourceId={}, errorType={}",
-                context.snapshot.sourceId(), ex.getClass().getSimpleName());
+            log.warn("存量扫描单条约束异常: sourceId={}, sqlState={}, errorType={}",
+                context.snapshot.sourceId(), SqlStateUtils.extractSqlState(ex), ex.getClass().getSimpleName());
             return false;
         }
         if (existsFileObject(context.snapshot.sourceId(), objectKey)) {
-            context.existingKeys.add(objectKey);
+            batchExistingKeys.add(objectKey);
             context.skippedExisting++;
             return false;
         }
         if (attempt < maxAttempts) {
             return true;
         }
-        context.skippedConflict++;
-        context.addWarning("并发同名冲突已跳过: " + objectKey);
+        if (context.strategy == ConflictStrategy.SKIP) {
+            context.skippedConflict++;
+            context.addWarning("并发同名冲突已跳过: " + objectKey);
+        } else {
+            context.recordFailure("并发命名冲突重试耗尽，入库失败: " + objectKey);
+        }
         return false;
     }
 
@@ -514,7 +629,13 @@ public class StorageScanServiceImpl implements StorageScanService {
         return count != null && count > 0L;
     }
 
-    private void applyOutcome(EntryOutcome outcome, String objectKey, long fileSize, ScanContext context) {
+    private void applyOutcome(
+        EntryOutcome outcome,
+        String objectKey,
+        long fileSize,
+        Set<String> batchExistingKeys,
+        ScanContext context
+    ) {
         if (outcome == null) {
             context.recordFailure("单条入库事务未返回结果: " + objectKey);
             return;
@@ -524,7 +645,7 @@ public class StorageScanServiceImpl implements StorageScanService {
                 context.importedFiles++;
                 context.createdDirectories += outcome.createdDirs();
                 context.importedBytes += fileSize;
-                context.existingKeys.add(objectKey);
+                batchExistingKeys.add(objectKey);
                 if (outcome.remappedDirs() != null && !outcome.remappedDirs().isEmpty()) {
                     context.remappedDirs.putAll(outcome.remappedDirs());
                 }
@@ -535,6 +656,19 @@ public class StorageScanServiceImpl implements StorageScanService {
             }
             case FAILED -> context.recordFailure(outcome.warning());
             default -> context.recordFailure("单条入库状态未知，已跳过: " + objectKey);
+        }
+    }
+
+    private void refreshUsedBytesOnExit(ScanSnapshot snapshot, boolean aborted) {
+        if (!aborted) {
+            refreshUsedBytesIfNeeded(snapshot);
+            return;
+        }
+        try {
+            refreshUsedBytesIfNeeded(snapshot);
+        } catch (RuntimeException ex) {
+            log.warn("扫描中止后刷新存储源已用容量失败: sourceId={}, errorType={}",
+                snapshot.sourceId(), ex.getClass().getSimpleName());
         }
     }
 
@@ -557,7 +691,7 @@ public class StorageScanServiceImpl implements StorageScanService {
                 || locked.getLastProbedAt() == null
                 || locked.getUsedBytes() == null
                 || locked.getUsedBytes() < managedBytes;
-            if (!shouldUpdate) {
+            if (!shouldUpdate || Objects.equals(locked.getUsedBytes(), managedBytes)) {
                 return;
             }
             storageSourceMapper.update(null, new LambdaUpdateWrapper<StorageSource>()
@@ -567,34 +701,35 @@ public class StorageScanServiceImpl implements StorageScanService {
         });
     }
 
-    private String normalizeAndValidateEntryKey(String rawKey, ScanContext context) {
+    private PreparedEntry prepareEntry(RemoteEntry entry) {
+        if (entry == null) {
+            return PreparedEntry.invalid("远端返回空文件条目，已跳过");
+        }
         String normalized;
         try {
-            normalized = StoragePathUtils.normalizeRelativeKey(rawKey);
+            normalized = StoragePathUtils.normalizeRelativeKey(entry.objectKey());
         } catch (StorageException ex) {
-            context.recordFailure("跳过非法对象键条目: " + ex.getMessage());
-            return null;
+            return PreparedEntry.invalid("跳过非法对象键条目: " + ex.getMessage());
         }
         if (normalized.length() > MAX_OBJECT_KEY_LENGTH) {
-            context.recordFailure("对象键长度超出 1024 字符上限，已跳过");
-            return null;
+            return PreparedEntry.invalid("对象键长度超出 1024 字符上限，已跳过");
         }
         for (String segment : normalized.split(ROOT_PATH)) {
             if (segment.length() > MAX_NODE_NAME_LENGTH) {
-                context.recordFailure("路径段名称超出 255 字符上限，已跳过: " + segment.substring(0, 32));
-                return null;
+                return PreparedEntry.invalid(
+                    "路径段名称超出 255 字符上限，已跳过: " + segment.substring(0, MAX_WARNING_SEGMENT_PREVIEW_LENGTH)
+                );
             }
         }
-        return normalized;
+        return PreparedEntry.valid(entry, normalized);
     }
 
     private String resolveMimeType(String fileName, String rawMimeType) {
-        boolean hasCustomMime = rawMimeType != null
-            && !rawMimeType.isBlank()
-            && !DEFAULT_MIME_TYPE.equalsIgnoreCase(rawMimeType.trim());
-        if (hasCustomMime) {
-            String trimmed = rawMimeType.trim();
-            return trimmed.length() > MAX_MIME_TYPE_LENGTH ? trimmed.substring(0, MAX_MIME_TYPE_LENGTH) : trimmed;
+        String mediaType = normalizeMediaType(rawMimeType);
+        if (!mediaType.isEmpty() && !DEFAULT_MIME_TYPE.equals(mediaType)) {
+            return mediaType.length() > MAX_MIME_TYPE_LENGTH
+                ? mediaType.substring(0, MAX_MIME_TYPE_LENGTH)
+                : mediaType;
         }
         int lastDot = fileName.lastIndexOf('.');
         boolean hasExtension = lastDot > 0 && lastDot < fileName.length() - 1;
@@ -605,11 +740,35 @@ public class StorageScanServiceImpl implements StorageScanService {
         return EXTENSION_MIME_MAP.getOrDefault(ext, DEFAULT_MIME_TYPE);
     }
 
+    private String normalizeMediaType(String rawMimeType) {
+        if (rawMimeType == null) {
+            return "";
+        }
+        int semiIndex = rawMimeType.indexOf(MIME_PARAM_DELIMITER);
+        String base = semiIndex >= 0 ? rawMimeType.substring(0, semiIndex) : rawMimeType;
+        return base.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private boolean isDirectoryPrefixOnly(String rawPrefix) {
+        if (rawPrefix == null || rawPrefix.isBlank()) {
+            return false;
+        }
+        String trimmed = rawPrefix.trim();
+        char lastChar = trimmed.charAt(trimmed.length() - 1);
+        return lastChar == '/' || lastChar == WINDOWS_SEPARATOR;
+    }
+
     private String normalizeScanPrefix(String rawPrefix) {
         if (rawPrefix == null || rawPrefix.isBlank()) {
             return "";
         }
         return StoragePathUtils.normalizePrefix(rawPrefix);
+    }
+
+    private void validateScanPrefixLength(String rawPrefix) {
+        if (rawPrefix != null && rawPrefix.length() > StorageScanRequest.MAX_PREFIX_LENGTH) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "扫描前缀长度不能超过 512 个字符");
+        }
     }
 
     private StorageSource requireActiveSource(Long sourceId) {
@@ -638,9 +797,9 @@ public class StorageScanServiceImpl implements StorageScanService {
         }
     }
 
-    private String resolveAndValidateTargetParentPath(long targetParentId) {
+    private void validateTargetParentExists(long targetParentId) {
         if (targetParentId == ROOT_PARENT_ID) {
-            return ROOT_PATH;
+            return;
         }
         VirtualNode target = virtualNodeMapper.selectById(targetParentId);
         boolean activeTarget = target != null && target.getStatus() == VirtualNodeStatus.ACTIVE;
@@ -650,24 +809,26 @@ public class StorageScanServiceImpl implements StorageScanService {
         if (target.getNodeType() != VirtualNodeType.DIR) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "目标父节点必须是目录");
         }
-        return target.getLogicalPath();
     }
 
-    private void verifyTargetParentStillActive(long targetParentId) {
+    private String verifyAndLockTargetParentPath(long targetParentId) {
         if (targetParentId == ROOT_PARENT_ID) {
-            return;
+            return ROOT_PATH;
         }
-        VirtualNode target = virtualNodeMapper.selectById(targetParentId);
+        VirtualNode target = virtualNodeMapper.selectByIdForShare(targetParentId);
         boolean validDir = target != null
             && target.getStatus() == VirtualNodeStatus.ACTIVE
-            && target.getNodeType() == VirtualNodeType.DIR;
+            && target.getNodeType() == VirtualNodeType.DIR
+            && target.getLogicalPath() != null
+            && !target.getLogicalPath().isBlank();
         if (!validDir) {
             throw new BusinessException(ErrorCode.CONFLICT, "扫描期间目标父目录已失效，扫描已中止");
         }
+        return target.getLogicalPath();
     }
 
     private String joinLogicalPath(String parentPath, String name) {
-        return ROOT_PATH.equals(parentPath) ? ROOT_PATH + name : parentPath + ROOT_PATH + name;
+        return parentPath.endsWith(ROOT_PATH) ? parentPath + name : parentPath + ROOT_PATH + name;
     }
 
     private FileObject buildFileObject(Long sourceId, String objectKey, long fileSize, String mimeType, Instant now) {
@@ -743,12 +904,60 @@ public class StorageScanServiceImpl implements StorageScanService {
         FAILED
     }
 
-    private record ScanSnapshot(Long sourceId, StorageType sourceType, String encryptedConfig, String basePath) {
+    /**
+     * 扫描开始时捕获的存储源不可变快照（覆写 {@code toString} 屏蔽密文）
+     *
+     * @param sourceId        存储源 ID
+     * @param sourceType      存储类型
+     * @param encryptedConfig 加密配置密文
+     * @param basePath        存储源基准路径
+     */
+    record ScanSnapshot(Long sourceId, StorageType sourceType, String encryptedConfig, String basePath) {
+
+        @Override
+        public String toString() {
+            return "ScanSnapshot[sourceId=" + sourceId
+                + ", sourceType=" + sourceType
+                + ", encryptedConfig=***"
+                + ", basePath=" + basePath + "]";
+        }
     }
 
+    /**
+     * 节点名称拆分后的主干与扩展名
+     *
+     * @param stem      名称主干
+     * @param extension 含前导点的扩展名（无扩展名时为空串）
+     */
     private record NameParts(String stem, String extension) {
     }
 
+    /**
+     * 批次内预校验后的远端条目包装
+     *
+     * @param entry          原始远端条目
+     * @param normalizedKey  规范化相对对象键（非法条目为 {@code null}）
+     * @param failureMessage 预校验失败原因（合法条目为 {@code null}）
+     */
+    private record PreparedEntry(RemoteEntry entry, String normalizedKey, String failureMessage) {
+
+        private static PreparedEntry valid(RemoteEntry entry, String normalizedKey) {
+            return new PreparedEntry(entry, normalizedKey, null);
+        }
+
+        private static PreparedEntry invalid(String failureMessage) {
+            return new PreparedEntry(null, null, failureMessage);
+        }
+    }
+
+    /**
+     * 单条文件事务执行结果
+     *
+     * @param status       处理状态
+     * @param createdDirs  新建目录数
+     * @param warning      告警摘要
+     * @param remappedDirs 事务内新增的冲突重命名目录映射
+     */
     private record EntryOutcome(
         OutcomeStatus status,
         int createdDirs,
@@ -757,7 +966,16 @@ public class StorageScanServiceImpl implements StorageScanService {
     ) {
     }
 
+    /**
+     * 单级逻辑目录解析结果
+     *
+     * @param outcomeStatus 处理状态
+     * @param node          复用的或新建的目录节点
+     * @param created       是否为本轮新建目录
+     * @param warning       失败或跳过告警
+     */
     private record DirResolution(OutcomeStatus outcomeStatus, VirtualNode node, boolean created, String warning) {
+
         private static DirResolution reused(VirtualNode node) {
             return new DirResolution(OutcomeStatus.IMPORTED, node, false, null);
         }
@@ -771,7 +989,16 @@ public class StorageScanServiceImpl implements StorageScanService {
         }
     }
 
+    /**
+     * 文件节点名称与逻辑路径解析结果
+     *
+     * @param outcomeStatus 处理状态
+     * @param name          最终文件名
+     * @param logicalPath   最终逻辑路径
+     * @param warning       失败或跳过告警
+     */
     private record NameResolution(OutcomeStatus outcomeStatus, String name, String logicalPath, String warning) {
+
         private static NameResolution ok(String name, String logicalPath) {
             return new NameResolution(OutcomeStatus.IMPORTED, name, logicalPath, null);
         }
@@ -781,33 +1008,74 @@ public class StorageScanServiceImpl implements StorageScanService {
         }
     }
 
+    /**
+     * 单轮扫描执行期间的累计统计与目录重映射上下文
+     */
     private static final class ScanContext {
+
+        /**
+         * 存储源启动快照
+         */
         private final ScanSnapshot snapshot;
+
+        /**
+         * 目标挂载父目录 ID
+         */
         private final long targetParentId;
-        private final String targetParentPath;
+
+        /**
+         * 生效的同名冲突处理策略
+         */
         private final ConflictStrategy strategy;
-        private final Set<String> existingKeys;
+
+        /**
+         * 单轮已提交的冲突重命名目录映射缓存（键为 {@code parentId/segment}）
+         */
         private final Map<String, Long> remappedDirs = new HashMap<>(INITIAL_REMAPPED_DIR_CAPACITY);
+
+        /**
+         * 有界告警摘要列表
+         */
         private final List<String> warnings = new ArrayList<>();
+
+        /**
+         * 成功纳管的文件数量
+         */
         private int importedFiles;
+
+        /**
+         * 新建的虚拟目录数量
+         */
         private int createdDirectories;
+
+        /**
+         * 因已存在而幂等跳过的数量
+         */
         private int skippedExisting;
+
+        /**
+         * 因同名冲突策略跳过的数量
+         */
         private int skippedConflict;
+
+        /**
+         * 校验或写入失败的数量
+         */
         private int failedCount;
+
+        /**
+         * 本轮成功纳管的文件总字节数
+         */
         private long importedBytes;
 
         private ScanContext(
             ScanSnapshot snapshot,
             long targetParentId,
-            String targetParentPath,
-            ConflictStrategy strategy,
-            Set<String> existingKeys
+            ConflictStrategy strategy
         ) {
             this.snapshot = snapshot;
             this.targetParentId = targetParentId;
-            this.targetParentPath = targetParentPath;
             this.strategy = strategy;
-            this.existingKeys = existingKeys;
         }
 
         private void recordFailure(String message) {
