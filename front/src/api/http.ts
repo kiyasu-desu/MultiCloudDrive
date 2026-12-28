@@ -1,4 +1,4 @@
-import axios, { AxiosError } from 'axios'
+import axios, { AxiosError, type AxiosRequestConfig } from 'axios'
 
 export interface ApiResponse<T> {
   code: number
@@ -48,7 +48,39 @@ http.interceptors.response.use(
   }
 )
 
-export async function getJson<T>(url: string): Promise<T> {
-  const data = await http.get(url)
+export async function getJson<T>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  const data = await http.get(url, config)
+  return data as unknown as T
+}
+
+export async function postJson<T, D = unknown>(
+  url: string,
+  body?: D,
+  config?: AxiosRequestConfig
+): Promise<T> {
+  const data = await http.post(url, body, config)
+  return data as unknown as T
+}
+
+export async function putJson<T, D = unknown>(
+  url: string,
+  body?: D,
+  config?: AxiosRequestConfig
+): Promise<T> {
+  const data = await http.put(url, body, config)
+  return data as unknown as T
+}
+
+export async function patchJson<T, D = unknown>(
+  url: string,
+  body?: D,
+  config?: AxiosRequestConfig
+): Promise<T> {
+  const data = await http.patch(url, body, config)
+  return data as unknown as T
+}
+
+export async function deleteJson<T = void>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  const data = await http.delete(url, config)
   return data as unknown as T
 }
