@@ -116,3 +116,9 @@ cd back && mvn test
 # 前端类型检查与生产构建
 cd front && pnpm run type-check && pnpm run build
 ```
+
+> **独立测试库说明**：自动化测试（`test` profile）默认连接 `TEST_DB_NAME`（默认 `multiclouddrive_test`），避免污染开发库数据与加密主密钥。全新空数据卷启动时由 `docker/postgres/01-create-test-db.sql` 自动创建；若本地已存在旧 `mcd_pg_data` 数据卷，先执行 `docker compose up -d postgres` 同步环境变量，再手动补建一次测试库：
+>
+> ```bash
+> docker exec -i mcd-postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < docker/postgres/01-create-test-db.sql
+> ```
