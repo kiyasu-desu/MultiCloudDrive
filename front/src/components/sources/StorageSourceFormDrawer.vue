@@ -180,11 +180,37 @@ function handlePriorityWeightChange(value: number | null | undefined) {
   clearFieldError('priorityWeight')
 }
 
+function revalidateFieldIfHasError(field: string) {
+  if (field in fieldErrors.value) {
+    validateSingleField(field)
+  }
+}
+
+function handleS3AccessKeyInput() {
+  clearFieldError('accessKey')
+  revalidateFieldIfHasError('secretKey')
+}
+
+function handleS3AccessKeyBlur() {
+  validateSingleField('accessKey')
+  revalidateFieldIfHasError('secretKey')
+}
+
 function handleWebDavUsernameInput() {
   clearFieldError('username')
   if (form.username.trim().length === 0 && form.password.length > 0) {
     form.password = ''
     clearFieldError('password')
+  }
+  revalidateFieldIfHasError('password')
+}
+
+function handleDrawerClosed() {
+  if (!props.modelValue) {
+    resetProbeState()
+    fieldErrors.value = {}
+    submitError.value = ''
+    applyFormState(createDefaultSourceForm('LOCAL'))
   }
 }
 
@@ -195,6 +221,9 @@ watch(
     fieldErrors.value = {}
     submitError.value = ''
     if (!visible) {
+      form.accessKey = ''
+      form.secretKey = ''
+      form.password = ''
       return
     }
     if (mode === 'edit' && source) {
@@ -229,8 +258,11 @@ watch(
 )
 
 function handleVisibleChange(nextVisible: boolean) {
-  if (!nextVisible && (saving.value || probing.value)) {
+  if (!nextVisible && saving.value) {
     return
+  }
+  if (!nextVisible) {
+    resetProbeState()
   }
   emit('update:modelValue', nextVisible)
 }
@@ -244,6 +276,9 @@ function handleClose() {
 }
 
 async function handleTestConnection() {
+  if (saving.value || probing.value) {
+    return
+  }
   submitError.value = ''
   const errors = validateSourceForm(form, props.mode, editCtx.value, 'probe')
   if (Object.keys(errors).length > 0) {
@@ -279,6 +314,9 @@ async function handleTestConnection() {
 }
 
 async function handleSubmit() {
+  if (saving.value || probing.value) {
+    return
+  }
   submitError.value = ''
   const errors = validateSourceForm(form, props.mode, editCtx.value, 'save')
   fieldErrors.value = errors
@@ -307,10 +345,11 @@ async function handleSubmit() {
     :model-value="modelValue"
     size="min(560px, 94vw)"
     destroy-on-close
-    :close-on-click-modal="!saving && !probing"
-    :close-on-press-escape="!saving && !probing"
+    :close-on-click-modal="!saving"
+    :close-on-press-escape="!saving"
     :show-close="!saving"
     @update:model-value="handleVisibleChange"
+    @closed="handleDrawerClosed"
   >
     <template #header>
       <h2 class="drawer-title">{{ drawerTitle }}</h2>
@@ -319,6 +358,7 @@ async function handleSubmit() {
     <el-form
       label-position="top"
       class="source-form"
+      :disabled="saving"
       @submit.prevent="handleSubmit"
     >
       <el-form-item label="存储源类型" required>
@@ -433,8 +473,8 @@ async function handleSubmit() {
             autocorrect="off"
             autocapitalize="none"
             spellcheck="false"
-            @input="clearFieldError('accessKey')"
-            @blur="validateSingleField('accessKey')"
+            @input="handleS3AccessKeyInput"
+            @blur="handleS3AccessKeyBlur"
           />
           <p v-if="mode === 'edit'" class="field-hint">
             当前已配置：{{ source?.maskedAccessKey ?? '******' }}，留空保持不变。
@@ -553,7 +593,7 @@ async function handleSubmit() {
               v-model="form.quotaUnit"
               class="quota-unit-select"
               aria-label="逻辑配额单位"
-              @change="clearFieldError('quotaValue')"
+              @change="validateSingleField('quotaValue')"
             >
               <el-option
                 v-for="unit in QUOTA_UNIT_OPTIONS"
@@ -567,19 +607,20 @@ async function handleSubmit() {
         </el-form-item>
       </div>
 
-      <div class="feedback-stack" role="status" aria-live="polite">
-        <el-alert
-          v-if="probeResult"
-          :type="probeAlertType"
-          :title="probeAlertTitle"
-          :closable="false"
-          show-icon
-        >
-          <p class="alert-detail">{{ probeResult.message || '连通性探测已完成。' }}</p>
-          <p v-if="probeCapacitySummary" class="alert-detail alert-meta">
-            {{ probeCapacitySummary }}
-          </p>
-        </el-alert>
+      <div class="feedback-stack">
+        <div v-if="probeResult" role="status" aria-live="polite">
+          <el-alert
+            :type="probeAlertType"
+            :title="probeAlertTitle"
+            :closable="false"
+            show-icon
+          >
+            <p class="alert-detail">{{ probeResult.message || '连通性探测已完成。' }}</p>
+            <p v-if="probeCapacitySummary" class="alert-detail alert-meta">
+              {{ probeCapacitySummary }}
+            </p>
+          </el-alert>
+        </div>
 
         <el-alert
           v-if="probeError"

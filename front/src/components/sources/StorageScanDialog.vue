@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {computed, ref, watch} from 'vue'
+import {ApiError} from '@/api/http'
 import {
   scanSource,
   type ConflictStrategy,
@@ -12,7 +13,8 @@ import {
   formatBytes,
   formatLatency,
   getStorageTypeShortLabel,
-  summarizeSourceLocation
+  summarizeSourceLocation,
+  validateRelativeStoragePath
 } from '@/utils/storageSource'
 
 const props = defineProps<{
@@ -23,6 +25,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   scanned: [result: StorageScanResponse]
+  'sync-needed': []
 }>()
 
 const prefix = ref('')
@@ -105,17 +108,19 @@ function handleClose() {
 }
 
 async function handleScan() {
-  if (!props.source) {
+  if (scanning.value || !props.source) {
     return
   }
+  scanResult.value = null
   scanError.value = ''
   prefixError.value = ''
   targetParentError.value = ''
 
   // 仅去除首尾空白，保留末尾 "/" 以对齐后端目录边界精确匹配语义
   const trimmedPrefix = prefix.value.trim()
-  if (trimmedPrefix.length > MAX_BASE_PATH_LENGTH) {
-    prefixError.value = `扫描前缀长度不能超过 ${MAX_BASE_PATH_LENGTH} 个字符`
+  const prefixValidationError = validateRelativeStoragePath(trimmedPrefix, '扫描前缀')
+  if (prefixValidationError) {
+    prefixError.value = prefixValidationError
     return
   }
   if (!Number.isInteger(targetParentId.value) || targetParentId.value < 0) {
@@ -134,7 +139,15 @@ async function handleScan() {
     scanResult.value = result
     emit('scanned', result)
   } catch (err) {
+    if (err instanceof ApiError && err.code === 0 && err.message.includes('超时')) {
+      scanError.value = '存量扫描请求超时，后端可能仍在后台执行，已尝试同步列表状态，请稍后刷新确认。'
+      emit('sync-needed')
+      return
+    }
     scanError.value = err instanceof Error ? err.message : '存量扫描失败，请检查存储源状态后重试'
+    if (err instanceof ApiError && (err.code === 404 || err.code === 409 || err.code === 0)) {
+      emit('sync-needed')
+    }
   } finally {
     scanning.value = false
   }
@@ -160,7 +173,12 @@ async function handleScan() {
       <div class="target-location">{{ summarizeSourceLocation(source) }}</div>
     </div>
 
-    <el-form label-position="top" class="scan-form" @submit.prevent="handleScan">
+    <el-form
+      label-position="top"
+      class="scan-form"
+      :disabled="scanning"
+      @submit.prevent="handleScan"
+    >
       <el-form-item label="扫描子目录前缀" :error="prefixError">
         <el-input
           v-model="prefix"
@@ -197,6 +215,7 @@ async function handleScan() {
           link
           type="primary"
           native-type="button"
+          aria-controls="scan-advanced-panel"
           :aria-expanded="showAdvanced"
           @click="showAdvanced = !showAdvanced"
         >
@@ -204,7 +223,8 @@ async function handleScan() {
         </el-button>
 
         <el-form-item
-          v-if="showAdvanced"
+          v-show="showAdvanced"
+          id="scan-advanced-panel"
           label="目标父目录 ID"
           :error="targetParentError"
           class="advanced-item"
