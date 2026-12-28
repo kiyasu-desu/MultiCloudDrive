@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Refresh, Search } from '@element-plus/icons-vue'
-import { ApiError } from '@/api/http'
+import {computed, onMounted, reactive, ref} from 'vue'
+import {ElMessage, ElMessageBox} from 'element-plus'
+import {Plus, Refresh, Search} from '@element-plus/icons-vue'
+import {ApiError} from '@/api/http'
 import {
   deleteSource,
   getSource,
@@ -47,6 +47,10 @@ const editingSource = ref<StorageSourceResponse | null>(null)
 const scanDialogVisible = ref(false)
 const scanningSource = ref<StorageSourceResponse | null>(null)
 
+let listSeq = 0
+let activeListRequestSeq = 0
+let drawerIntentSeq = 0
+
 const statusFilterOptions: { value: HealthStatus; label: string }[] = (
   ['ONLINE', 'DEGRADED', 'OFFLINE', 'UNVERIFIED', 'DISABLED'] as HealthStatus[]
 ).map((status) => ({
@@ -88,7 +92,7 @@ const filteredSources = computed(() => {
 })
 
 const typeCounts = computed(() => {
-  const counts: Record<StorageType, number> = { LOCAL: 0, S3: 0, WEBDAV: 0 }
+  const counts: Record<StorageType, number> = {LOCAL: 0, S3: 0, WEBDAV: 0}
   for (const item of sources.value) {
     counts[item.sourceType]++
   }
@@ -133,7 +137,7 @@ const latencySummary = computed(() => {
     .map((item) => item.lastLatencyMs)
     .filter((ms): ms is number => ms != null && Number.isFinite(ms))
   if (samples.length === 0) {
-    return { count: 0, avg: null as number | null, max: null as number | null }
+    return {count: 0, avg: null as number | null, max: null as number | null}
   }
   const sum = samples.reduce((acc, value) => acc + value, 0)
   return {
@@ -170,6 +174,7 @@ function resetFilters() {
 }
 
 function replaceSourceRow(updated: StorageSourceResponse) {
+  listSeq++
   const index = sources.value.findIndex((item) => item.id === updated.id)
   if (index >= 0) {
     sources.value[index] = updated
@@ -177,32 +182,57 @@ function replaceSourceRow(updated: StorageSourceResponse) {
 }
 
 async function loadSources() {
+  const seq = ++listSeq
+  activeListRequestSeq = seq
   loading.value = true
   loadError.value = ''
   try {
-    sources.value = await listSources()
+    const items = await listSources()
+    if (seq !== listSeq) {
+      return
+    }
+    sources.value = items
   } catch (err) {
+    if (seq !== listSeq) {
+      return
+    }
     loadError.value = err instanceof Error ? err.message : '加载存储源列表失败，请检查后端服务状态'
   } finally {
-    loading.value = false
+    if (seq === activeListRequestSeq) {
+      loading.value = false
+    }
   }
 }
 
 function openCreateDrawer() {
+  drawerIntentSeq++
   drawerMode.value = 'create'
   editingSource.value = null
   drawerVisible.value = true
 }
 
 async function openEditDrawer(row: StorageSourceResponse) {
+  if (loadingDetailMap[row.id]) {
+    return
+  }
+  const seq = ++drawerIntentSeq
   loadingDetailMap[row.id] = true
   try {
     const detail = await getSource(row.id)
+    if (seq !== drawerIntentSeq) {
+      return
+    }
     drawerMode.value = 'edit'
     editingSource.value = detail
     drawerVisible.value = true
   } catch (err) {
+    if (seq !== drawerIntentSeq) {
+      return
+    }
     ElMessage.error(err instanceof Error ? err.message : `获取存储源「${row.name}」详情失败`)
+    if (err instanceof ApiError && err.code === 404) {
+      await loadSources()
+    }
   } finally {
     loadingDetailMap[row.id] = false
   }
@@ -235,6 +265,7 @@ async function handleProbe(row: StorageSourceResponse) {
   probingMap[row.id] = true
   try {
     const result = await probeSource(row.id)
+    listSeq++
     const index = sources.value.findIndex((item) => item.id === row.id)
     if (index >= 0) {
       const current = sources.value[index]
@@ -250,8 +281,9 @@ async function handleProbe(row: StorageSourceResponse) {
     const probeLabel = HEALTH_STATUS_META[result.probeStatus].label
     const aggLabel = HEALTH_STATUS_META[result.sourceHealthStatus].label
     if (result.probeStatus !== result.sourceHealthStatus) {
+      const detailSuffix = result.message ? `：${result.message}` : ''
       ElMessage.warning(
-        `「${row.name}」本次探活：${probeLabel}（${formatLatency(result.latencyMs)}），状态机聚合判定为：${aggLabel}`
+        `「${row.name}」本次探活：${probeLabel}（${formatLatency(result.latencyMs)}），状态机聚合判定为：${aggLabel}${detailSuffix}`
       )
     } else if (result.sourceHealthStatus === 'ONLINE') {
       ElMessage.success(`「${row.name}」探活在线，耗时 ${formatLatency(result.latencyMs)}`)
@@ -271,6 +303,7 @@ async function handleProbe(row: StorageSourceResponse) {
 }
 
 function openScanDialog(row: StorageSourceResponse) {
+  drawerIntentSeq++
   scanningSource.value = row
   scanDialogVisible.value = true
 }
@@ -360,7 +393,8 @@ onMounted(() => {
         <div class="kpi-label">节点健康分布</div>
         <div class="kpi-value">在线 {{ statusCounts.ONLINE }}</div>
         <div class="kpi-hint">
-          降级 {{ statusCounts.DEGRADED }} · 离线 {{ statusCounts.OFFLINE }} · 待探活 {{ statusCounts.UNVERIFIED }} · 停用 {{ statusCounts.DISABLED }}
+          降级 {{ statusCounts.DEGRADED }} · 离线 {{ statusCounts.OFFLINE }} · 待探活 {{ statusCounts.UNVERIFIED }} · 停用
+          {{ statusCounts.DISABLED }}
         </div>
       </el-card>
 
@@ -371,7 +405,8 @@ onMounted(() => {
         </div>
         <div class="kpi-hint">
           <template v-if="capacitySummary.counted > 0">
-            {{ formatBytes(capacitySummary.usedBytes) }} / {{ formatBytes(capacitySummary.totalBytes) }}（计入 {{ capacitySummary.counted }} 个节点）
+            {{ formatBytes(capacitySummary.usedBytes) }} / {{ formatBytes(capacitySummary.totalBytes) }}（计入
+            {{ capacitySummary.counted }} 个节点）
           </template>
           <template v-else>暂无上报总容量的已启用节点</template>
         </div>
@@ -406,7 +441,7 @@ onMounted(() => {
               class="filter-select"
               aria-label="按存储类型筛选"
             >
-              <el-option label="全部类型" value="ALL" />
+              <el-option label="全部类型" value="ALL"/>
               <el-option
                 v-for="item in STORAGE_TYPE_OPTIONS"
                 :key="item.value"
@@ -419,7 +454,7 @@ onMounted(() => {
               class="filter-select"
               aria-label="按健康状态筛选"
             >
-              <el-option label="全部状态" value="ALL" />
+              <el-option label="全部状态" value="ALL"/>
               <el-option
                 v-for="item in statusFilterOptions"
                 :key="item.value"
@@ -474,9 +509,8 @@ onMounted(() => {
       </el-empty>
 
       <div
-        v-else
-        class="table-scroll"
-        tabindex="0"
+        v-else-if="sources.length > 0 || loading"
+        class="table-container"
         role="region"
         aria-label="异构存储源列表"
       >
@@ -485,7 +519,7 @@ onMounted(() => {
           :data="filteredSources"
           row-key="id"
           stripe
-          style="inline-size: 100%; min-inline-size: 980px"
+          style="inline-size: 100%"
         >
           <el-table-column label="存储源" min-width="200">
             <template #default="{ row }">
@@ -625,6 +659,7 @@ onMounted(() => {
       v-model="scanDialogVisible"
       :source="scanningSource"
       @scanned="handleScanned"
+      @sync-needed="loadSources"
     />
   </section>
 </template>
@@ -670,8 +705,9 @@ onMounted(() => {
   margin-block-end: 16px;
 }
 
-.table-scroll {
-  overflow-x: auto;
+.table-container {
+  inline-size: 100%;
+  min-inline-size: 0;
 }
 
 .source-name-row,
