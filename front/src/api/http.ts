@@ -1,4 +1,4 @@
-import axios, { AxiosError } from 'axios'
+import axios, { AxiosError, type AxiosRequestConfig } from 'axios'
 
 export interface ApiResponse<T> {
   code: number
@@ -24,6 +24,23 @@ export const http = axios.create({
   timeout: 15000
 })
 
+function resolveNetworkErrorMessage(
+  error: AxiosError<ApiResponse<unknown>>,
+  status: number
+): string {
+  const isTimeout =
+    error.code === 'ECONNABORTED' ||
+    error.code === 'ETIMEDOUT' ||
+    (status === 0 && typeof error.message === 'string' && error.message.toLowerCase().includes('timeout'))
+  if (isTimeout) {
+    return '请求超时，请检查后端服务状态或稍后重试'
+  }
+  if (error.code === 'ERR_NETWORK') {
+    return '网络连接失败，请确认后端服务已启动'
+  }
+  return error.message || '网络请求失败，请检查后端服务状态'
+}
+
 http.interceptors.response.use(
   (response) => {
     const payload = response.data as ApiResponse<unknown> | undefined
@@ -43,12 +60,44 @@ http.interceptors.response.use(
       )
     }
     const status = error.response?.status ?? 0
-    const message = error.message || '网络请求失败，请检查后端服务状态'
+    const message = resolveNetworkErrorMessage(error, status)
     return Promise.reject(new ApiError(status, message))
   }
 )
 
-export async function getJson<T>(url: string): Promise<T> {
-  const data = await http.get(url)
+export async function getJson<T>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  const data = await http.get(url, config)
+  return data as unknown as T
+}
+
+export async function postJson<T, D = unknown>(
+  url: string,
+  body?: D,
+  config?: AxiosRequestConfig
+): Promise<T> {
+  const data = await http.post(url, body, config)
+  return data as unknown as T
+}
+
+export async function putJson<T, D = unknown>(
+  url: string,
+  body?: D,
+  config?: AxiosRequestConfig
+): Promise<T> {
+  const data = await http.put(url, body, config)
+  return data as unknown as T
+}
+
+export async function patchJson<T, D = unknown>(
+  url: string,
+  body?: D,
+  config?: AxiosRequestConfig
+): Promise<T> {
+  const data = await http.patch(url, body, config)
+  return data as unknown as T
+}
+
+export async function deleteJson<T = void>(url: string, config?: AxiosRequestConfig): Promise<T> {
+  const data = await http.delete(url, config)
   return data as unknown as T
 }
