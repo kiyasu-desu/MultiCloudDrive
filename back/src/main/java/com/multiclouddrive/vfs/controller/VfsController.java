@@ -8,11 +8,14 @@ import com.multiclouddrive.vfs.dto.VfsMoveRequest;
 import com.multiclouddrive.vfs.dto.VfsMutationResponse;
 import com.multiclouddrive.vfs.dto.VfsNodeResponse;
 import com.multiclouddrive.vfs.dto.VfsRenameRequest;
+import com.multiclouddrive.vfs.dto.VfsUploadResponse;
 import com.multiclouddrive.vfs.model.VirtualNodeType;
 import com.multiclouddrive.vfs.service.VfsMutationService;
 import com.multiclouddrive.vfs.service.VfsTreeService;
+import com.multiclouddrive.vfs.service.VfsUploadService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -21,6 +24,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
 
@@ -41,6 +45,11 @@ public class VfsController {
      * 虚拟目录树重命名与批量移动变更服务
      */
     private final VfsMutationService vfsMutationService;
+
+    /**
+     * 虚拟文件系统流式上传服务
+     */
+    private final VfsUploadService vfsUploadService;
 
     /**
      * 浏览指定逻辑目录下的活跃直接子节点与面包屑导航
@@ -115,5 +124,22 @@ public class VfsController {
     @PatchMapping("/move")
     public ApiResponse<VfsMutationResponse> moveNodes(@Valid @RequestBody VfsMoveRequest request) {
         return ApiResponse.ok(vfsMutationService.moveNodes(request));
+    }
+
+    /**
+     * 按智能自动路由或指定存储源流式上传文件至目标虚拟目录
+     *
+     * @param parentId        目标父目录 ID（缺省表示逻辑根目录 {@code 0}）
+     * @param file            待上传的 multipart 文件分片
+     * @param storageSourceId 可选的显式存储源 ID（缺省时启用智能自动路由）
+     * @return 上传后的脱敏文件节点信息与路由决策摘要
+     */
+    @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ApiResponse<VfsUploadResponse> uploadFile(
+        @RequestParam(required = false) Long parentId,
+        @RequestParam("file") MultipartFile file,
+        @RequestParam(required = false) Long storageSourceId
+    ) {
+        return ApiResponse.ok(vfsUploadService.uploadFile(parentId, file, storageSourceId));
     }
 }

@@ -13,27 +13,34 @@ import com.multiclouddrive.vfs.dto.VfsMoveRequest;
 import com.multiclouddrive.vfs.dto.VfsMutationResponse;
 import com.multiclouddrive.vfs.dto.VfsNodeResponse;
 import com.multiclouddrive.vfs.dto.VfsRenameRequest;
+import com.multiclouddrive.vfs.dto.VfsUploadResponse;
 import com.multiclouddrive.vfs.model.VirtualNodeType;
 import com.multiclouddrive.vfs.service.VfsMutationService;
 import com.multiclouddrive.vfs.service.VfsTreeService;
+import com.multiclouddrive.vfs.service.VfsUploadService;
 import com.multiclouddrive.vfs.support.VfsPathSupport;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -68,6 +75,12 @@ class VfsControllerTest {
      */
     @MockitoBean
     private VfsMutationService vfsMutationService;
+
+    /**
+     * 模拟的虚拟文件系统流式上传服务
+     */
+    @MockitoBean
+    private VfsUploadService vfsUploadService;
 
     /**
      * 验证目录浏览（默认与全参绑定）、目录树列表及节点详情查询路由与字段序列化
@@ -282,5 +295,84 @@ class VfsControllerTest {
             .andExpect(jsonPath("$.code").value(400));
 
         verifyNoInteractions(vfsMutationService);
+    }
+
+    /**
+     * 验证文件上传接口支持自动路由与显式指定存储源，且响应不包含敏感字段
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRouteAutoAndExplicitMultipartUploadsWithoutSensitiveFields() throws Exception {
+        VfsNodeResponse uploadedNode = new VfsNodeResponse(
+            21L, 0L, VirtualNodeType.FILE, "hello.txt", "/hello.txt",
+            5L, "text/plain", 3L, "本地主盘", StorageType.LOCAL, HealthStatus.ONLINE,
+            SAMPLE_TIME, SAMPLE_TIME
+        );
+        when(vfsUploadService.uploadFile(isNull(), any(), isNull()))
+            .thenReturn(new VfsUploadResponse(uploadedNode, 0.78d, Boolean.TRUE));
+        when(vfsUploadService.uploadFile(eq(2L), any(), eq(4L)))
+            .thenReturn(new VfsUploadResponse(uploadedNode, 0.62d, Boolean.FALSE));
+
+        MockMultipartFile file = new MockMultipartFile(
+            "file",
+            "hello.txt",
+            MediaType.TEXT_PLAIN_VALUE,
+            "hello".getBytes(StandardCharsets.UTF_8)
+        );
+
+        mockMvc.perform(multipart("/api/v1/vfs/upload").file(file))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.node.id").value(21))
+            .andExpect(jsonPath("$.data.routeScore").value(0.78d))
+            .andExpect(jsonPath("$.data.autoRouted").value(true))
+            .andExpect(jsonPath("$.data.node.objectKey").doesNotExist())
+            .andExpect(jsonPath("$.data.encryptedConfig").doesNotExist());
+
+        mockMvc.perform(multipart("/api/v1/vfs/upload")
+                .file(file)
+                .param("parentId", "2")
+                .param("storageSourceId", "4"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.routeScore").value(0.62d))
+            .andExpect(jsonPath("$.data.autoRouted").value(false));
+
+        verify(vfsUploadService).uploadFile(isNull(), any(), isNull());
+        verify(vfsUploadService).uploadFile(eq(2L), any(), eq(4L));
+    }
+
+    /**
+     * 验证缺失文件分片、错误媒体类型、文件超限与存储源不可达异常映射
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldMapUploadValidationMediaTypeAndExceptionStatusCodes() throws Exception {
+        mockMvc.perform(multipart("/api/v1/vfs/upload").param("parentId", "0"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(post("/api/v1/vfs/upload")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        verifyNoInteractions(vfsUploadService);
+
+        MockMultipartFile file = new MockMultipartFile("file", "big.bin", MediaType.APPLICATION_OCTET_STREAM_VALUE, new byte[]{1, 2});
+        when(vfsUploadService.uploadFile(eq(1L), any(), isNull()))
+            .thenThrow(new MaxUploadSizeExceededException(1L));
+        mockMvc.perform(multipart("/api/v1/vfs/upload").file(file).param("parentId", "1"))
+            .andExpect(status().isPayloadTooLarge())
+            .andExpect(jsonPath("$.code").value(413));
+
+        when(vfsUploadService.uploadFile(eq(2L), any(), isNull()))
+            .thenThrow(new BusinessException(ErrorCode.STORAGE_UNAVAILABLE, "无可用在线存储源"));
+        mockMvc.perform(multipart("/api/v1/vfs/upload").file(file).param("parentId", "2"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.code").value(503));
     }
 }

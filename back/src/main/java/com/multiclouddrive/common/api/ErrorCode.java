@@ -11,6 +11,7 @@ public enum ErrorCode {
     BAD_REQUEST(400, HttpStatus.BAD_REQUEST, "请求参数非法或校验未通过"),
     NOT_FOUND(404, HttpStatus.NOT_FOUND, "节点或资源不存在"),
     CONFLICT(409, HttpStatus.CONFLICT, "重名或状态冲突"),
+    PAYLOAD_TOO_LARGE(413, HttpStatus.PAYLOAD_TOO_LARGE, "上传文件大小超出系统限制"),
     INTERNAL_ERROR(500, HttpStatus.INTERNAL_SERVER_ERROR, "系统内部异常"),
     STORAGE_UNAVAILABLE(503, HttpStatus.SERVICE_UNAVAILABLE, "外部存储源不可达");
 

@@ -5,6 +5,9 @@ import com.multiclouddrive.source.entity.StorageSource;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
+
+import java.time.Instant;
 
 /**
  * 异构存储源 {@code storage_source} 表 Mapper 接口
@@ -40,4 +43,21 @@ public interface StorageSourceMapper extends BaseMapper<StorageSource> {
         + "priority_weight, health_status, last_latency_ms, last_probed_at, created_at, updated_at "
         + "FROM storage_source WHERE id = #{id} FOR UPDATE")
     StorageSource selectByIdForUpdate(@Param("id") Long id);
+
+    /**
+     * 原子累加指定存储源的已使用容量字节数并刷新更新时间
+     *
+     * @param id         存储源主键 ID
+     * @param deltaBytes 本次新增写入的字节增量
+     * @param updatedAt  更新时间
+     * @return 受影响行数（存储源不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE storage_source "
+        + "SET used_bytes = used_bytes + #{deltaBytes}, updated_at = #{updatedAt} "
+        + "WHERE id = #{id}")
+    int incrementUsedBytes(
+        @Param("id") Long id,
+        @Param("deltaBytes") long deltaBytes,
+        @Param("updatedAt") Instant updatedAt
+    );
 }
