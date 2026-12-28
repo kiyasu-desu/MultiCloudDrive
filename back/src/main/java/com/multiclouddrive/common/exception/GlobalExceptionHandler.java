@@ -3,10 +3,12 @@ package com.multiclouddrive.common.exception;
 import com.multiclouddrive.common.api.ApiResponse;
 import com.multiclouddrive.common.api.ErrorCode;
 import com.multiclouddrive.security.CredentialCryptoException;
+import com.multiclouddrive.vfs.exception.RangeNotSatisfiableException;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
@@ -16,12 +18,15 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.io.IOException;
+import java.util.Locale;
 import java.util.stream.Collectors;
 
 /**
@@ -65,6 +70,32 @@ public class GlobalExceptionHandler {
      * 不支持的请求媒体类型对外提示文案
      */
     private static final String UNSUPPORTED_MEDIA_TYPE_MESSAGE = "请求 Content-Type 不受支持，请检查接口媒体类型要求";
+
+    /**
+     * Range 响应头接受单位标识
+     */
+    private static final String ACCEPT_RANGES_BYTES = "bytes";
+
+    /**
+     * 客户端断开连接判定 cause 链遍历深度上限
+     */
+    private static final int MAX_CAUSE_DEPTH = 16;
+
+    /**
+     * 常见客户端主动断开连接异常类名关键字
+     */
+    private static final String[] CLIENT_ABORT_CLASS_NAMES = {"ClientAbortException", "EofException"};
+
+    /**
+     * 常见客户端主动断开连接 IO 异常消息关键字（小写比对或中文原生提示）
+     */
+    private static final String[] CLIENT_ABORT_MESSAGES = {
+        "broken pipe",
+        "connection reset",
+        "software in your host machine",
+        "已建立的连接",
+        "强迫关闭"
+    };
 
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ApiResponse<Void>> handleBusinessException(BusinessException ex) {
@@ -217,12 +248,71 @@ public class GlobalExceptionHandler {
             .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR));
     }
 
+    @ExceptionHandler(RangeNotSatisfiableException.class)
+    public ResponseEntity<ApiResponse<Void>> handleRangeNotSatisfiable(RangeNotSatisfiableException ex) {
+        log.warn("Range 请求不可满足 [416]: totalSize={}, message={}", ex.getTotalSize(), ex.getMessage());
+        return ResponseEntity
+            .status(ErrorCode.RANGE_NOT_SATISFIABLE.getHttpStatus())
+            .header(HttpHeaders.CONTENT_RANGE, ex.toContentRangeHeader())
+            .header(HttpHeaders.ACCEPT_RANGES, ACCEPT_RANGES_BYTES)
+            .body(ApiResponse.fail(ErrorCode.RANGE_NOT_SATISFIABLE, ex.getMessage()));
+    }
+
+    /**
+     * 静默处理流式响应期间客户端主动断连（如拖拽视频进度条或取消下载），避免污染错误日志
+     *
+     * @param ex 异步请求连接不可用异常
+     * @return 空响应体（连接已关闭，不再写回 JSON）
+     */
+    @ExceptionHandler(AsyncRequestNotUsableException.class)
+    public ResponseEntity<Void> handleAsyncRequestNotUsable(AsyncRequestNotUsableException ex) {
+        log.debug("客户端已主动断开流式连接: message={}", ex.getMessage());
+        return null;
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Void>> handleUnexpectedException(Exception ex) {
+        if (isClientAbort(ex)) {
+            log.debug("检测到客户端主动断开连接: type={}, message={}", ex.getClass().getSimpleName(), ex.getMessage());
+            return null;
+        }
         log.error("未捕获系统异常", ex);
         return ResponseEntity
             .status(ErrorCode.INTERNAL_ERROR.getHttpStatus())
             .body(ApiResponse.fail(ErrorCode.INTERNAL_ERROR));
+    }
+
+    /**
+     * 判断异常或其原因链是否属于客户端主动断开连接
+     *
+     * @param throwable 待判定异常
+     * @return 属于客户端断连时返回 {@code true}，否则返回 {@code false}
+     */
+    public static boolean isClientAbort(Throwable throwable) {
+        Throwable cursor = throwable;
+        int depth = 0;
+        while (cursor != null && depth < MAX_CAUSE_DEPTH) {
+            if (cursor instanceof AsyncRequestNotUsableException) {
+                return true;
+            }
+            String className = cursor.getClass().getSimpleName();
+            for (String abortClass : CLIENT_ABORT_CLASS_NAMES) {
+                if (className.contains(abortClass)) {
+                    return true;
+                }
+            }
+            if (cursor instanceof IOException && cursor.getMessage() != null) {
+                String lowerMessage = cursor.getMessage().toLowerCase(Locale.ROOT);
+                for (String abortMessage : CLIENT_ABORT_MESSAGES) {
+                    if (lowerMessage.contains(abortMessage)) {
+                        return true;
+                    }
+                }
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return false;
     }
 
     private String formatFieldError(FieldError fieldError) {
