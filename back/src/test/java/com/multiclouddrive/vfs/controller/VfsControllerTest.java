@@ -14,8 +14,11 @@ import com.multiclouddrive.vfs.dto.VfsMutationResponse;
 import com.multiclouddrive.vfs.dto.VfsNodeResponse;
 import com.multiclouddrive.vfs.dto.VfsRenameRequest;
 import com.multiclouddrive.vfs.dto.VfsUploadResponse;
+import com.multiclouddrive.vfs.exception.RangeNotSatisfiableException;
+import com.multiclouddrive.vfs.model.VfsStreamPayload;
 import com.multiclouddrive.vfs.model.VirtualNodeType;
 import com.multiclouddrive.vfs.service.VfsMutationService;
+import com.multiclouddrive.vfs.service.VfsStreamService;
 import com.multiclouddrive.vfs.service.VfsTreeService;
 import com.multiclouddrive.vfs.service.VfsUploadService;
 import com.multiclouddrive.vfs.support.VfsPathSupport;
@@ -23,27 +26,36 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -81,6 +93,12 @@ class VfsControllerTest {
      */
     @MockitoBean
     private VfsUploadService vfsUploadService;
+
+    /**
+     * 模拟的虚拟文件系统流式下载与预览服务
+     */
+    @MockitoBean
+    private VfsStreamService vfsStreamService;
 
     /**
      * 验证目录浏览（默认与全参绑定）、目录树列表及节点详情查询路由与字段序列化
@@ -372,6 +390,94 @@ class VfsControllerTest {
         when(vfsUploadService.uploadFile(eq(2L), any(), isNull()))
             .thenThrow(new BusinessException(ErrorCode.STORAGE_UNAVAILABLE, "无可用在线存储源"));
         mockMvc.perform(multipart("/api/v1/vfs/upload").file(file).param("parentId", "2"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(jsonPath("$.code").value(503));
+    }
+
+    /**
+     * 验证流式下载中文文件名（RFC 5987 attachment）与 Range 206 内联预览响应头及字节体
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldStreamDownloadAndPartialInlinePreviewWithSecurityHeaders() throws Exception {
+        byte[] fullData = "hello-stream-body".getBytes(StandardCharsets.UTF_8);
+        byte[] sliceData = "stream".getBytes(StandardCharsets.UTF_8);
+        when(vfsStreamService.openDownloadStream(10L, null)).thenReturn(new VfsStreamPayload(
+            10L,
+            "测试报告.txt",
+            "text/plain",
+            HttpStatus.OK,
+            fullData.length,
+            fullData.length,
+            null,
+            Boolean.FALSE,
+            64 * 1024,
+            new ByteArrayInputStream(fullData)
+        ));
+        when(vfsStreamService.openPreviewStream(11L, "bytes=6-11")).thenReturn(new VfsStreamPayload(
+            11L,
+            "page.html",
+            "text/plain; charset=utf-8",
+            HttpStatus.PARTIAL_CONTENT,
+            sliceData.length,
+            fullData.length,
+            "bytes 6-11/" + fullData.length,
+            Boolean.TRUE,
+            64 * 1024,
+            new ByteArrayInputStream(sliceData)
+        ));
+
+        MvcResult downloadAsync = mockMvc.perform(get("/api/v1/vfs/download/10"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+        mockMvc.perform(asyncDispatch(downloadAsync))
+            .andExpect(status().isOk())
+            .andExpect(header().string(HttpHeaders.ACCEPT_RANGES, "bytes"))
+            .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+            .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, containsString("attachment")))
+            .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, containsString("filename*=UTF-8''")))
+            .andExpect(content().bytes(fullData));
+
+        MvcResult previewAsync = mockMvc.perform(get("/api/v1/vfs/preview/11")
+                .header(HttpHeaders.RANGE, "bytes=6-11"))
+            .andExpect(request().asyncStarted())
+            .andReturn();
+        mockMvc.perform(asyncDispatch(previewAsync))
+            .andExpect(status().isPartialContent())
+            .andExpect(header().string(HttpHeaders.CONTENT_RANGE, "bytes 6-11/" + fullData.length))
+            .andExpect(header().string(HttpHeaders.ACCEPT_RANGES, "bytes"))
+            .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+            .andExpect(header().string(HttpHeaders.CONTENT_TYPE, containsString("text/plain")))
+            .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, containsString("inline")))
+            .andExpect(content().bytes(sliceData));
+    }
+
+    /**
+     * 验证 416、404 与 503 在流式响应启动前直接返回标准 JSON 错误响应
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldReturnJsonErrorsFor416AndStreamPrecheckFailures() throws Exception {
+        when(vfsStreamService.openPreviewStream(20L, "bytes=999-"))
+            .thenThrow(new RangeNotSatisfiableException(100L, "Range 起始偏移超出文件长度"));
+        when(vfsStreamService.openPreviewStream(21L, null))
+            .thenThrow(new BusinessException(ErrorCode.NOT_FOUND, "目标文件不存在"));
+        when(vfsStreamService.openDownloadStream(22L, null))
+            .thenThrow(new BusinessException(ErrorCode.STORAGE_UNAVAILABLE, "存储源不可达"));
+
+        mockMvc.perform(get("/api/v1/vfs/preview/20").header(HttpHeaders.RANGE, "bytes=999-"))
+            .andExpect(status().isRequestedRangeNotSatisfiable())
+            .andExpect(header().string(HttpHeaders.CONTENT_RANGE, "bytes */100"))
+            .andExpect(header().string(HttpHeaders.ACCEPT_RANGES, "bytes"))
+            .andExpect(jsonPath("$.code").value(416));
+
+        mockMvc.perform(get("/api/v1/vfs/preview/21"))
+            .andExpect(status().isNotFound())
+            .andExpect(jsonPath("$.code").value(404));
+
+        mockMvc.perform(get("/api/v1/vfs/download/22"))
             .andExpect(status().isServiceUnavailable())
             .andExpect(jsonPath("$.code").value(503));
     }
