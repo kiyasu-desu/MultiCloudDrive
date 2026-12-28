@@ -6,7 +6,10 @@ import com.multiclouddrive.vfs.model.VfsNodeProjection;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
+import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -159,4 +162,116 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
         + "ORDER BY id "
         + "FOR SHARE")
     List<VirtualNode> selectActiveAncestorsForShare(@Param("nodeId") Long nodeId);
+
+    /**
+     * 按主键升序加排他锁查询种子节点、其全部活跃目录祖先链以及可选子树的全部活跃后代节点
+     * <br>
+     * 基于 {@code parent_id} 关系边递归而非 {@code LIKE} 字符串前缀，避免目录名含 {@code %}/{@code _} 误伤兄弟目录
+     *
+     * @param seedIds        待锁定的种子节点 ID 集合（调用方须确保非空）
+     * @param subtreeRootIds 需一并锁定的子树根节点 ID 集合（可为空或 {@code null}）
+     * @return 按主键升序排列并已加 {@code FOR UPDATE} 锁的节点列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE up_chain AS ("
+        + "SELECT id, parent_id, 0 AS depth, ARRAY[id] AS visited "
+        + "FROM virtual_node "
+        + "WHERE id IN "
+        + "<foreach collection='seedIds' item='seedId' open='(' separator=',' close=')'>#{seedId}</foreach> "
+        + "UNION ALL "
+        + "SELECT p.id, p.parent_id, c.depth + 1, c.visited || p.id "
+        + "FROM virtual_node p "
+        + "INNER JOIN up_chain c ON p.id = c.parent_id "
+        + "WHERE c.parent_id &gt; 0 AND p.status = 'ACTIVE' AND p.node_type = 'DIR' "
+        + "AND c.depth &lt; 1024 AND NOT (p.id = ANY(c.visited))"
+        + ")"
+        + "<if test='subtreeRootIds != null and !subtreeRootIds.isEmpty()'>"
+        + ", down_tree AS ("
+        + "SELECT id, parent_id, 0 AS depth, ARRAY[id] AS visited "
+        + "FROM virtual_node "
+        + "WHERE status = 'ACTIVE' AND id IN "
+        + "<foreach collection='subtreeRootIds' item='rootId' open='(' separator=',' close=')'>#{rootId}</foreach> "
+        + "UNION ALL "
+        + "SELECT ch.id, ch.parent_id, d.depth + 1, d.visited || ch.id "
+        + "FROM virtual_node ch "
+        + "INNER JOIN down_tree d ON ch.parent_id = d.id "
+        + "WHERE ch.status = 'ACTIVE' AND d.depth &lt; 1024 AND NOT (ch.id = ANY(d.visited))"
+        + ")"
+        + "</if>"
+        + "SELECT id, parent_id, node_type, name, logical_path, file_object_id, status, "
+        + "original_parent_id, deleted_at, created_at, updated_at "
+        + "FROM virtual_node "
+        + "WHERE id IN ("
+        + "SELECT id FROM up_chain"
+        + "<if test='subtreeRootIds != null and !subtreeRootIds.isEmpty()'>"
+        + " UNION SELECT id FROM down_tree"
+        + "</if>"
+        + ") "
+        + "ORDER BY id "
+        + "FOR UPDATE"
+        + "</script>")
+    List<VirtualNode> selectSubtreeAndAncestorsForUpdate(
+        @Param("seedIds") Collection<Long> seedIds,
+        @Param("subtreeRootIds") Collection<Long> subtreeRootIds
+    );
+
+    /**
+     * 递归查询指定根节点集合下的全部 {@code ACTIVE} 后代节点 ID（不含根节点自身，含深度上限与环检测）
+     *
+     * @param rootIds 起始根节点 ID 集合（调用方须确保非空）
+     * @return 按主键升序排列的活跃后代节点 ID 列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE down_tree AS ("
+        + "SELECT id, parent_id, 0 AS depth, ARRAY[id] AS visited "
+        + "FROM virtual_node "
+        + "WHERE status = 'ACTIVE' AND id IN "
+        + "<foreach collection='rootIds' item='rootId' open='(' separator=',' close=')'>#{rootId}</foreach> "
+        + "UNION ALL "
+        + "SELECT ch.id, ch.parent_id, d.depth + 1, d.visited || ch.id "
+        + "FROM virtual_node ch "
+        + "INNER JOIN down_tree d ON ch.parent_id = d.id "
+        + "WHERE ch.status = 'ACTIVE' AND d.depth &lt; 1024 AND NOT (ch.id = ANY(d.visited))"
+        + ") "
+        + "SELECT DISTINCT id FROM down_tree WHERE depth &gt; 0 ORDER BY id"
+        + "</script>")
+    List<Long> selectActiveDescendantIds(@Param("rootIds") Collection<Long> rootIds);
+
+    /**
+     * 更新 {@code ACTIVE} 虚拟节点的父目录、名称、完整逻辑路径与更新时间
+     *
+     * @param id          虚拟节点主键 ID
+     * @param parentId    新父目录 ID（{@code 0} 表示逻辑根目录）
+     * @param name        新节点名称
+     * @param logicalPath 新完整逻辑路径
+     * @param updatedAt   更新时间
+     * @return 受影响行数（非活跃或不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE virtual_node "
+            + "SET parent_id = #{parentId}, name = #{name}, logical_path = #{logicalPath}, updated_at = #{updatedAt} "
+            + "WHERE id = #{id} AND status = 'ACTIVE'")
+    int updateLocationAndPath(
+        @Param("id") Long id,
+        @Param("parentId") Long parentId,
+        @Param("name") String name,
+        @Param("logicalPath") String logicalPath,
+        @Param("updatedAt") Instant updatedAt
+    );
+
+    /**
+     * 级联更新 {@code ACTIVE} 后代虚拟节点的完整逻辑路径与更新时间
+     *
+     * @param id          后代虚拟节点主键 ID
+     * @param logicalPath 新完整逻辑路径
+     * @param updatedAt   更新时间
+     * @return 受影响行数（非活跃或不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE virtual_node "
+        + "SET logical_path = #{logicalPath}, updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND status = 'ACTIVE'")
+    int updateLogicalPath(
+        @Param("id") Long id,
+        @Param("logicalPath") String logicalPath,
+        @Param("updatedAt") Instant updatedAt
+    );
 }

@@ -9,8 +9,12 @@ import com.multiclouddrive.vfs.dto.VfsChildrenResponse;
 import com.multiclouddrive.vfs.dto.VfsChildrenResponse.BreadcrumbItem;
 import com.multiclouddrive.vfs.dto.VfsDirectoryItem;
 import com.multiclouddrive.vfs.dto.VfsMkdirRequest;
+import com.multiclouddrive.vfs.dto.VfsMoveRequest;
+import com.multiclouddrive.vfs.dto.VfsMutationResponse;
 import com.multiclouddrive.vfs.dto.VfsNodeResponse;
+import com.multiclouddrive.vfs.dto.VfsRenameRequest;
 import com.multiclouddrive.vfs.model.VirtualNodeType;
+import com.multiclouddrive.vfs.service.VfsMutationService;
 import com.multiclouddrive.vfs.service.VfsTreeService;
 import com.multiclouddrive.vfs.support.VfsPathSupport;
 import org.junit.jupiter.api.Test;
@@ -30,6 +34,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -57,6 +62,12 @@ class VfsControllerTest {
      */
     @MockitoBean
     private VfsTreeService vfsTreeService;
+
+    /**
+     * 模拟的虚拟节点变更服务
+     */
+    @MockitoBean
+    private VfsMutationService vfsMutationService;
 
     /**
      * 验证目录浏览（默认与全参绑定）、目录树列表及节点详情查询路由与字段序列化
@@ -192,5 +203,84 @@ class VfsControllerTest {
                 .content("{\"parentId\":0,\"name\":\"dup\"}"))
             .andExpect(status().isConflict())
             .andExpect(jsonPath("$.code").value(409));
+    }
+
+    /**
+     * 验证重命名与批量移动 REST 接口正常路由及响应字段序列化
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRouteRenameAndMoveEndpoints() throws Exception {
+        VfsNodeResponse renamedDir = new VfsNodeResponse(
+            2L, 0L, VirtualNodeType.DIR, "archive", "/archive",
+            null, null, null, null, null, null, SAMPLE_TIME, SAMPLE_TIME
+        );
+        VfsMutationResponse renameResp = new VfsMutationResponse("batch-r-1", 1, 3, List.of(renamedDir));
+        VfsMutationResponse moveResp = new VfsMutationResponse("batch-m-1", 2, 1, List.of(renamedDir));
+        when(vfsMutationService.renameNode(any(VfsRenameRequest.class))).thenReturn(renameResp);
+        when(vfsMutationService.moveNodes(any(VfsMoveRequest.class))).thenReturn(moveResp);
+
+        mockMvc.perform(patch("/api/v1/vfs/rename")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeId\":2,\"newName\":\"archive\"}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.batchId").value("batch-r-1"))
+            .andExpect(jsonPath("$.data.affectedCount").value(1))
+            .andExpect(jsonPath("$.data.cascadedDescendantCount").value(3))
+            .andExpect(jsonPath("$.data.affectedNodes[0].logicalPath").value("/archive"));
+
+        mockMvc.perform(patch("/api/v1/vfs/move")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[2,5],\"targetParentId\":0}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.batchId").value("batch-m-1"))
+            .andExpect(jsonPath("$.data.affectedCount").value(2))
+            .andExpect(jsonPath("$.data.cascadedDescendantCount").value(1));
+
+        verify(vfsMutationService).renameNode(eq(new VfsRenameRequest(2L, "archive")));
+        verify(vfsMutationService).moveNodes(eq(new VfsMoveRequest(List.of(2L, 5L), 0L)));
+    }
+
+    /**
+     * 验证 {@code @Valid} 拦截非法重命名与批量移动请求时返回 400 且不调用变更服务
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRejectInvalidRenameAndMoveBodiesWithoutInvokingMutationService() throws Exception {
+        mockMvc.perform(patch("/api/v1/vfs/rename")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeId\":0,\"newName\":\"ok\"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(patch("/api/v1/vfs/rename")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeId\":2,\"newName\":\"   \"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(patch("/api/v1/vfs/move")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[],\"targetParentId\":0}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(patch("/api/v1/vfs/move")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[1],\"targetParentId\":-1}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(patch("/api/v1/vfs/move")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[1,0],\"targetParentId\":0}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        verifyNoInteractions(vfsMutationService);
     }
 }

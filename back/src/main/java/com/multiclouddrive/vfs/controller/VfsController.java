@@ -4,12 +4,17 @@ import com.multiclouddrive.common.api.ApiResponse;
 import com.multiclouddrive.vfs.dto.VfsChildrenResponse;
 import com.multiclouddrive.vfs.dto.VfsDirectoryItem;
 import com.multiclouddrive.vfs.dto.VfsMkdirRequest;
+import com.multiclouddrive.vfs.dto.VfsMoveRequest;
+import com.multiclouddrive.vfs.dto.VfsMutationResponse;
 import com.multiclouddrive.vfs.dto.VfsNodeResponse;
+import com.multiclouddrive.vfs.dto.VfsRenameRequest;
 import com.multiclouddrive.vfs.model.VirtualNodeType;
+import com.multiclouddrive.vfs.service.VfsMutationService;
 import com.multiclouddrive.vfs.service.VfsTreeService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -31,6 +36,11 @@ public class VfsController {
      * 虚拟目录树浏览与建目录服务
      */
     private final VfsTreeService vfsTreeService;
+
+    /**
+     * 虚拟目录树重命名与批量移动变更服务
+     */
+    private final VfsMutationService vfsMutationService;
 
     /**
      * 浏览指定逻辑目录下的活跃直接子节点与面包屑导航
@@ -83,5 +93,27 @@ public class VfsController {
     @PostMapping("/mkdir")
     public ApiResponse<VfsNodeResponse> createDirectory(@Valid @RequestBody VfsMkdirRequest request) {
         return ApiResponse.ok(vfsTreeService.createDirectory(request));
+    }
+
+    /**
+     * 重命名单个活跃虚拟节点并同事务级联更新后代路径与操作快照
+     *
+     * @param request 重命名请求体
+     * @return 变更结果响应对象
+     */
+    @PatchMapping("/rename")
+    public ApiResponse<VfsMutationResponse> renameNode(@Valid @RequestBody VfsRenameRequest request) {
+        return ApiResponse.ok(vfsMutationService.renameNode(request));
+    }
+
+    /**
+     * 批量逻辑移动活跃虚拟节点至目标目录并同事务级联更新后代路径与操作快照
+     *
+     * @param request 批量移动请求体
+     * @return 变更结果响应对象
+     */
+    @PatchMapping("/move")
+    public ApiResponse<VfsMutationResponse> moveNodes(@Valid @RequestBody VfsMoveRequest request) {
+        return ApiResponse.ok(vfsMutationService.moveNodes(request));
     }
 }
