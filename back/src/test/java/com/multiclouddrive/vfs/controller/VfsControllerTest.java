@@ -1,0 +1,196 @@
+package com.multiclouddrive.vfs.controller;
+
+import com.multiclouddrive.common.api.ErrorCode;
+import com.multiclouddrive.common.exception.BusinessException;
+import com.multiclouddrive.common.exception.GlobalExceptionHandler;
+import com.multiclouddrive.storage.model.HealthStatus;
+import com.multiclouddrive.storage.model.StorageType;
+import com.multiclouddrive.vfs.dto.VfsChildrenResponse;
+import com.multiclouddrive.vfs.dto.VfsChildrenResponse.BreadcrumbItem;
+import com.multiclouddrive.vfs.dto.VfsDirectoryItem;
+import com.multiclouddrive.vfs.dto.VfsMkdirRequest;
+import com.multiclouddrive.vfs.dto.VfsNodeResponse;
+import com.multiclouddrive.vfs.model.VirtualNodeType;
+import com.multiclouddrive.vfs.service.VfsTreeService;
+import com.multiclouddrive.vfs.support.VfsPathSupport;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.time.Instant;
+import java.util.List;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/**
+ * {@link VfsController} 与 {@link GlobalExceptionHandler} Web MVC 切片测试
+ */
+@WebMvcTest(controllers = VfsController.class)
+@Import(GlobalExceptionHandler.class)
+class VfsControllerTest {
+
+    /**
+     * 测试基准时间戳
+     */
+    private static final Instant SAMPLE_TIME = Instant.parse("2026-12-28T10:00:00Z");
+
+    /**
+     * 模拟 MVC 请求执行器
+     */
+    @Autowired
+    private MockMvc mockMvc;
+
+    /**
+     * 模拟的虚拟目录树服务
+     */
+    @MockitoBean
+    private VfsTreeService vfsTreeService;
+
+    /**
+     * 验证目录浏览（默认与全参绑定）、目录树列表及节点详情查询路由与字段序列化
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRouteChildrenDirectoriesAndNodeDetailQueries() throws Exception {
+        VfsNodeResponse fileNode = new VfsNodeResponse(
+            12L, 2L, VirtualNodeType.FILE, "report.pdf", "/docs/report.pdf",
+            2048L, "application/pdf", 3L, "本地主盘", StorageType.LOCAL, HealthStatus.ONLINE,
+            SAMPLE_TIME, SAMPLE_TIME
+        );
+        VfsChildrenResponse childrenResp = new VfsChildrenResponse(
+            2L,
+            "/docs",
+            List.of(new BreadcrumbItem(0L, "根目录", "/"), new BreadcrumbItem(2L, "docs", "/docs")),
+            List.of(fileNode)
+        );
+        when(vfsTreeService.listChildren(null, null, null, null, null)).thenReturn(childrenResp);
+        when(vfsTreeService.listChildren(2L, "rep", VirtualNodeType.FILE, "size", "desc")).thenReturn(childrenResp);
+        when(vfsTreeService.listDirectories()).thenReturn(List.of(new VfsDirectoryItem(2L, 0L, "docs", "/docs")));
+        when(vfsTreeService.getNodeDetail(12L)).thenReturn(fileNode);
+
+        mockMvc.perform(get("/api/v1/vfs/children"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.parentId").value(2))
+            .andExpect(jsonPath("$.data.breadcrumbs[0].name").value("根目录"))
+            .andExpect(jsonPath("$.data.items[0].name").value("report.pdf"));
+
+        mockMvc.perform(get("/api/v1/vfs/children")
+                .param("parentId", "2")
+                .param("keyword", "rep")
+                .param("nodeType", "FILE")
+                .param("sortBy", "size")
+                .param("sortOrder", "desc"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].storageSourceName").value("本地主盘"));
+
+        mockMvc.perform(get("/api/v1/vfs/directories"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data[0].id").value(2))
+            .andExpect(jsonPath("$.data[0].logicalPath").value("/docs"));
+
+        mockMvc.perform(get("/api/v1/vfs/nodes/12"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.id").value(12))
+            .andExpect(jsonPath("$.data.storageSourceType").value("LOCAL"))
+            .andExpect(jsonPath("$.data.storageHealthStatus").value("ONLINE"));
+
+        verify(vfsTreeService).listChildren(null, null, null, null, null);
+        verify(vfsTreeService).listChildren(2L, "rep", VirtualNodeType.FILE, "size", "desc");
+    }
+
+    /**
+     * 验证新建目录成功路由（含省略 {@code parentId}）及 {@code @Valid} 非法参数拦截
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldCreateDirectoryAndRejectInvalidMkdirPayloads() throws Exception {
+        VfsNodeResponse created = new VfsNodeResponse(
+            5L, 0L, VirtualNodeType.DIR, "notes", "/notes",
+            null, null, null, null, null, null, SAMPLE_TIME, SAMPLE_TIME
+        );
+        when(vfsTreeService.createDirectory(any(VfsMkdirRequest.class))).thenReturn(created);
+
+        mockMvc.perform(post("/api/v1/vfs/mkdir")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"name\":\"notes\"}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.id").value(5))
+            .andExpect(jsonPath("$.data.logicalPath").value("/notes"));
+        verify(vfsTreeService).createDirectory(eq(new VfsMkdirRequest(null, "notes")));
+    }
+
+    /**
+     * 验证 {@code @Valid} 拦截空名称、负 {@code parentId} 及超长目录名时返回 400 且不调用服务
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRejectInvalidMkdirBodiesWithoutInvokingService() throws Exception {
+        mockMvc.perform(post("/api/v1/vfs/mkdir")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"parentId\":0,\"name\":\"   \"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(post("/api/v1/vfs/mkdir")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"parentId\":-1,\"name\":\"notes\"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        String overlongName = "a".repeat(VfsPathSupport.MAX_NODE_NAME_LENGTH + 1);
+        mockMvc.perform(post("/api/v1/vfs/mkdir")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"parentId\":0,\"name\":\"" + overlongName + "\"}"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        verifyNoInteractions(vfsTreeService);
+    }
+
+    /**
+     * 验证非法枚举查询参数、非数字路径参数以及业务异常状态码映射
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldMapBadQueryParamsAndBusinessExceptionsProperly() throws Exception {
+        mockMvc.perform(get("/api/v1/vfs/children").param("nodeType", "INVALID"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        mockMvc.perform(get("/api/v1/vfs/nodes/abc"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        when(vfsTreeService.getNodeDetail(999L))
+            .thenThrow(new BusinessException(ErrorCode.NOT_FOUND, "虚拟节点不存在或已失效"));
+        mockMvc.perform(get("/api/v1/vfs/nodes/999"))
+            .andExpect(status().isNotFound())
+            .andExpect(jsonPath("$.code").value(404));
+
+        when(vfsTreeService.createDirectory(any(VfsMkdirRequest.class)))
+            .thenThrow(new BusinessException(ErrorCode.CONFLICT, "当前目录下已存在同名节点"));
+        mockMvc.perform(post("/api/v1/vfs/mkdir")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"parentId\":0,\"name\":\"dup\"}"))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.code").value(409));
+    }
+}
