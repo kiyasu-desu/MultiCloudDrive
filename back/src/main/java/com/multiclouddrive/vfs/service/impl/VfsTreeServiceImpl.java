@@ -25,9 +25,13 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 逻辑虚拟目录树浏览与建目录服务实现
@@ -36,6 +40,11 @@ import java.util.Objects;
 @Service
 @RequiredArgsConstructor
 public class VfsTreeServiceImpl implements VfsTreeService {
+
+    /**
+     * 祖先目录链最大允许深度（与 {@code VARCHAR(2048)} 最短路径 {@code /a} 理论层数上限对齐）
+     */
+    private static final int MAX_ANCESTOR_DEPTH = 1024;
 
     /**
      * 逻辑根目录面包屑展示名称
@@ -144,6 +153,13 @@ public class VfsTreeServiceImpl implements VfsTreeService {
         if (projection == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "虚拟节点不存在或已失效");
         }
+        Long parentId = projection.getParentId();
+        if (parentId != null && parentId > VfsPathSupport.ROOT_PARENT_ID) {
+            List<VirtualNode> ancestors = virtualNodeMapper.selectActiveAncestors(parentId);
+            if (!isValidDirectoryAncestorChain(ancestors, parentId)) {
+                throw new BusinessException(ErrorCode.NOT_FOUND, "虚拟节点或其上级目录已失效");
+            }
+        }
         return VfsNodeResponse.from(projection);
     }
 
@@ -197,16 +213,20 @@ public class VfsTreeServiceImpl implements VfsTreeService {
         if (parentId == VfsPathSupport.ROOT_PARENT_ID) {
             return List.of(rootItem);
         }
-        VirtualNode currentDir = virtualNodeMapper.selectById(parentId);
-        if (currentDir == null || currentDir.getStatus() != VirtualNodeStatus.ACTIVE) {
+        List<VirtualNode> ancestors = virtualNodeMapper.selectActiveAncestors(parentId);
+        if (ancestors == null || ancestors.isEmpty()) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "目录不存在或已失效");
+        }
+        VirtualNode currentDir = ancestors.getLast();
+        if (currentDir == null
+            || !Objects.equals(currentDir.getId(), parentId)
+            || currentDir.getStatus() != VirtualNodeStatus.ACTIVE) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "目录不存在或已失效");
         }
         if (currentDir.getNodeType() != VirtualNodeType.DIR) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "目标节点不是目录，无法浏览子节点");
         }
-
-        List<VirtualNode> ancestors = virtualNodeMapper.selectActiveAncestors(parentId);
-        if (!isValidAncestorChain(ancestors, parentId)) {
+        if (!isValidDirectoryAncestorChain(ancestors, parentId)) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "目录或其上级目录已失效");
         }
 
@@ -218,28 +238,69 @@ public class VfsTreeServiceImpl implements VfsTreeService {
         return breadcrumbs;
     }
 
-    private boolean isValidAncestorChain(List<VirtualNode> ancestors, long targetDirId) {
-        if (ancestors == null || ancestors.isEmpty()) {
+    private boolean isValidDirectoryAncestorChain(List<VirtualNode> ancestors, long targetDirId) {
+        if (ancestors == null || ancestors.isEmpty() || ancestors.size() > MAX_ANCESTOR_DEPTH) {
             return false;
         }
-        VirtualNode top = ancestors.getFirst();
-        VirtualNode bottom = ancestors.getLast();
-        return Objects.equals(top.getParentId(), VfsPathSupport.ROOT_PARENT_ID)
-            && Objects.equals(bottom.getId(), targetDirId);
+        long expectedParentId = VfsPathSupport.ROOT_PARENT_ID;
+        for (VirtualNode node : ancestors) {
+            if (node == null
+                || node.getId() == null
+                || node.getStatus() != VirtualNodeStatus.ACTIVE
+                || node.getNodeType() != VirtualNodeType.DIR
+                || !Objects.equals(node.getParentId(), expectedParentId)) {
+                return false;
+            }
+            expectedParentId = node.getId();
+        }
+        return expectedParentId == targetDirId;
     }
 
     private String resolveAndLockParentPath(long parentId) {
         if (parentId == VfsPathSupport.ROOT_PARENT_ID) {
             return VfsPathSupport.ROOT_PATH;
         }
-        VirtualNode parent = virtualNodeMapper.selectByIdForShare(parentId);
+        List<VirtualNode> lockedNodes = virtualNodeMapper.selectActiveAncestorsForShare(parentId);
+        if (lockedNodes == null || lockedNodes.isEmpty()) {
+            throw new BusinessException(ErrorCode.NOT_FOUND, "父目录不存在或已失效");
+        }
+        Map<Long, VirtualNode> lockedById = HashMap.newHashMap(lockedNodes.size());
+        for (VirtualNode node : lockedNodes) {
+            if (node != null && node.getId() != null) {
+                lockedById.put(node.getId(), node);
+            }
+        }
+        VirtualNode parent = lockedById.get(parentId);
         if (parent == null || parent.getStatus() != VirtualNodeStatus.ACTIVE) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "父目录不存在或已失效");
         }
         if (parent.getNodeType() != VirtualNodeType.DIR) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "目标父节点不是目录");
         }
-        return parent.getLogicalPath();
+
+        // 从目标父目录逐级上溯复核锁后最新状态，不依赖查询返回顺序
+        Set<Long> visited = HashSet.newHashSet(lockedNodes.size());
+        VirtualNode cursor = parent;
+        int steps = 0;
+        while (true) {
+            if (cursor == null
+                || cursor.getId() == null
+                || cursor.getStatus() != VirtualNodeStatus.ACTIVE
+                || cursor.getNodeType() != VirtualNodeType.DIR
+                || steps >= MAX_ANCESTOR_DEPTH
+                || !visited.add(cursor.getId())) {
+                throw new BusinessException(ErrorCode.NOT_FOUND, "父目录或其上级目录已失效");
+            }
+            Long nextParentId = cursor.getParentId();
+            if (nextParentId == null || nextParentId < VfsPathSupport.ROOT_PARENT_ID) {
+                throw new BusinessException(ErrorCode.NOT_FOUND, "父目录或其上级目录已失效");
+            }
+            if (nextParentId == VfsPathSupport.ROOT_PARENT_ID) {
+                return parent.getLogicalPath();
+            }
+            cursor = lockedById.get(nextParentId);
+            steps++;
+        }
     }
 
     private String normalizeSortBy(String sortBy) {
@@ -256,7 +317,7 @@ public class VfsTreeServiceImpl implements VfsTreeService {
         if (SORT_BY_UPDATED_AT.equalsIgnoreCase(trimmed)) {
             return SORT_BY_UPDATED_AT;
         }
-        throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持的排序字段: " + trimmed);
+        throw new BusinessException(ErrorCode.BAD_REQUEST, "不支持的排序字段，仅支持 name、size 或 updatedAt");
     }
 
     private boolean isDescendingOrder(String sortOrder) {

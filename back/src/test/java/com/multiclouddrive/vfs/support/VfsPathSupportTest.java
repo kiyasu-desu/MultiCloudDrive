@@ -43,6 +43,7 @@ class VfsPathSupportTest {
         String maxLenName = "a".repeat(VfsPathSupport.MAX_NODE_NAME_LENGTH);
 
         assertThat(VfsPathSupport.normalizeAndValidateName("  毕业设计 报告.pdf  ")).isEqualTo("毕业设计 报告.pdf");
+        assertThat(VfsPathSupport.normalizeAndValidateName("\u3000目录\u3000")).isEqualTo("目录");
         assertThat(VfsPathSupport.normalizeAndValidateName(".gitignore")).isEqualTo(".gitignore");
         assertThat(VfsPathSupport.normalizeAndValidateName("100%_backup")).isEqualTo("100%_backup");
         assertThat(VfsPathSupport.normalizeAndValidateName(maxLenName)).isEqualTo(maxLenName);
@@ -57,6 +58,7 @@ class VfsPathSupportTest {
     @NullAndEmptySource
     @ValueSource(strings = {
         "   ",
+        "\u3000\u3000",
         ".",
         "..",
         "  ..  ",
@@ -119,7 +121,7 @@ class VfsPathSupportTest {
      */
     @ParameterizedTest
     @NullAndEmptySource
-    @ValueSource(strings = {"   ", "docs/2026"})
+    @ValueSource(strings = {"   ", "docs/2026", "//", "///", "/a//b", "/a\\b", "/a\nb", "/a\0b"})
     void shouldRejectInvalidParentPath(String invalidParentPath) {
         assertThatThrownBy(() -> VfsPathSupport.joinLogicalPath(invalidParentPath, "child"))
             .isInstanceOf(BusinessException.class)

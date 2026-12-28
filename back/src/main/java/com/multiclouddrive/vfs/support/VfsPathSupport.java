@@ -2,7 +2,6 @@ package com.multiclouddrive.vfs.support;
 
 import com.multiclouddrive.common.api.ErrorCode;
 import com.multiclouddrive.common.exception.BusinessException;
-import org.jetbrains.annotations.NotNull;
 
 /**
  * 逻辑虚拟目录树节点名称、标识与路径校验工具类
@@ -50,6 +49,11 @@ public final class VfsPathSupport {
     private static final char NUL_CHAR = '\0';
 
     /**
+     * 连续正斜杠非法路径片段
+     */
+    private static final String DOUBLE_SLASH = "//";
+
+    /**
      * 当前目录保留名称
      */
     private static final String CURRENT_DIR_NAME = ".";
@@ -76,14 +80,24 @@ public final class VfsPathSupport {
         if (rawName == null || rawName.isBlank()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称不能为空");
         }
-        // 先于 trim() 校验控制字符，避免首尾制表符、换行符或 NUL 被静默吞掉
+        // 先于 strip() 校验控制字符，避免首尾制表符、换行符或 NUL 被静默吞掉
         for (int i = 0; i < rawName.length(); i++) {
             char ch = rawName.charAt(i);
             if (ch == NUL_CHAR || Character.isISOControl(ch)) {
                 throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称不能包含控制字符");
             }
         }
-        return getTrimmed(rawName);
+        String stripped = rawName.strip();
+        if (stripped.length() > MAX_NODE_NAME_LENGTH) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称长度不能超过 255 个字符");
+        }
+        if (CURRENT_DIR_NAME.equals(stripped) || PARENT_DIR_NAME.equals(stripped)) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称不能为 . 或 ..");
+        }
+        if (stripped.indexOf(SLASH_CHAR) >= 0 || stripped.indexOf(BACKSLASH_CHAR) >= 0) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称不能包含路径分隔符 / 或 \\");
+        }
+        return stripped;
     }
 
     /**
@@ -97,6 +111,15 @@ public final class VfsPathSupport {
     public static String joinLogicalPath(String parentPath, String childName) {
         if (parentPath == null || parentPath.isBlank() || !parentPath.startsWith(ROOT_PATH)) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "父目录逻辑路径非法");
+        }
+        if (parentPath.indexOf(BACKSLASH_CHAR) >= 0 || parentPath.contains(DOUBLE_SLASH)) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "父目录逻辑路径非法");
+        }
+        for (int i = 0; i < parentPath.length(); i++) {
+            char ch = parentPath.charAt(i);
+            if (ch == NUL_CHAR || Character.isISOControl(ch)) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST, "父目录逻辑路径非法");
+            }
         }
         String normalizedParent = parentPath.length() > 1 && parentPath.endsWith(ROOT_PATH)
             ? parentPath.substring(0, parentPath.length() - 1)
@@ -133,21 +156,6 @@ public final class VfsPathSupport {
         if (nodeId == null || nodeId < MIN_VALID_ID) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "虚拟节点 ID 非法");
         }
-    }
-
-    @NotNull
-    private static String getTrimmed(String rawName) {
-        String trimmed = rawName.trim();
-        if (trimmed.length() > MAX_NODE_NAME_LENGTH) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称长度不能超过 255 个字符");
-        }
-        if (CURRENT_DIR_NAME.equals(trimmed) || PARENT_DIR_NAME.equals(trimmed)) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称不能为 . 或 ..");
-        }
-        if (trimmed.indexOf(SLASH_CHAR) >= 0 || trimmed.indexOf(BACKSLASH_CHAR) >= 0) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "节点名称不能包含路径分隔符 / 或 \\");
-        }
-        return trimmed;
     }
 
 }

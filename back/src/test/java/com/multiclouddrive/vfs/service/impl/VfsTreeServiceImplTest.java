@@ -81,7 +81,6 @@ class VfsTreeServiceImplTest {
     void shouldBuildNestedBreadcrumbsAndApplyFiltersAndSorting() {
         VirtualNode docsDir = dirEntity(10L, 0L, "docs", "/docs", VirtualNodeStatus.ACTIVE);
         VirtualNode yearDir = dirEntity(20L, 10L, "2026", "/docs/2026", VirtualNodeStatus.ACTIVE);
-        when(virtualNodeMapper.selectById(20L)).thenReturn(yearDir);
         when(virtualNodeMapper.selectActiveAncestors(20L)).thenReturn(List.of(docsDir, yearDir));
 
         VfsNodeProjection dirA = dirProjection(21L, 20L, "alpha", "/docs/2026/alpha", BASE_TIME);
@@ -115,6 +114,28 @@ class VfsTreeServiceImplTest {
     }
 
     /**
+     * 验证大小写同序节点稳定排序以及含 SQL 通配符关键词的字面量包含匹配
+     */
+    @Test
+    void shouldSortCaseInsensitiveTiesStablyAndMatchKeywordLiterally() {
+        VfsNodeProjection upper = fileProjection(1L, 0L, "Alpha", "/Alpha", 10L, BASE_TIME);
+        VfsNodeProjection lower = fileProjection(2L, 0L, "alpha", "/alpha", 10L, BASE_TIME);
+        VfsNodeProjection percentLiteral = fileProjection(3L, 0L, "100%_backup", "/100%_backup", 10L, BASE_TIME);
+        VfsNodeProjection wildcardLookalike = fileProjection(4L, 0L, "1000Xbackup", "/1000Xbackup", 10L, BASE_TIME);
+        when(virtualNodeMapper.selectActiveChildrenWithMeta(0L))
+            .thenReturn(Arrays.asList(lower, upper, wildcardLookalike, percentLiteral));
+
+        VfsChildrenResponse asc = vfsTreeService.listChildren(0L, "alpha", null, "name", "asc");
+        assertThat(asc.items()).extracting(VfsNodeResponse::name).containsExactly("Alpha", "alpha");
+
+        VfsChildrenResponse desc = vfsTreeService.listChildren(0L, "alpha", null, "name", "desc");
+        assertThat(desc.items()).extracting(VfsNodeResponse::name).containsExactly("alpha", "Alpha");
+
+        VfsChildrenResponse literalMatch = vfsTreeService.listChildren(0L, "100%_", null, "name", "asc");
+        assertThat(literalMatch.items()).extracting(VfsNodeResponse::name).containsExactly("100%_backup");
+    }
+
+    /**
      * 验证非法查询参数、无效父节点及断裂祖先链均被准确拦截
      */
     @Test
@@ -134,14 +155,14 @@ class VfsTreeServiceImplTest {
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
             .isEqualTo(ErrorCode.BAD_REQUEST);
 
-        when(virtualNodeMapper.selectById(99L)).thenReturn(null);
+        when(virtualNodeMapper.selectActiveAncestors(99L)).thenReturn(List.of());
         assertThatThrownBy(() -> vfsTreeService.listChildren(99L, null, null, null, null))
             .isInstanceOf(BusinessException.class)
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
             .isEqualTo(ErrorCode.NOT_FOUND);
 
         VirtualNode recycled = dirEntity(100L, 0L, "old", "/old", VirtualNodeStatus.RECYCLED);
-        when(virtualNodeMapper.selectById(100L)).thenReturn(recycled);
+        when(virtualNodeMapper.selectActiveAncestors(100L)).thenReturn(List.of(recycled));
         assertThatThrownBy(() -> vfsTreeService.listChildren(100L, null, null, null, null))
             .isInstanceOf(BusinessException.class)
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
@@ -154,16 +175,22 @@ class VfsTreeServiceImplTest {
         fileNode.setName("file.txt");
         fileNode.setLogicalPath("/file.txt");
         fileNode.setStatus(VirtualNodeStatus.ACTIVE);
-        when(virtualNodeMapper.selectById(101L)).thenReturn(fileNode);
+        when(virtualNodeMapper.selectActiveAncestors(101L)).thenReturn(List.of(fileNode));
         assertThatThrownBy(() -> vfsTreeService.listChildren(101L, null, null, null, null))
             .isInstanceOf(BusinessException.class)
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
             .isEqualTo(ErrorCode.BAD_REQUEST);
 
         VirtualNode orphanChild = dirEntity(102L, 50L, "sub", "/parent/sub", VirtualNodeStatus.ACTIVE);
-        when(virtualNodeMapper.selectById(102L)).thenReturn(orphanChild);
         when(virtualNodeMapper.selectActiveAncestors(102L)).thenReturn(List.of(orphanChild));
         assertThatThrownBy(() -> vfsTreeService.listChildren(102L, null, null, null, null))
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.NOT_FOUND);
+
+        VirtualNode childUnderFile = dirEntity(103L, 101L, "sub", "/file.txt/sub", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectActiveAncestors(103L)).thenReturn(List.of(fileNode, childUnderFile));
+        assertThatThrownBy(() -> vfsTreeService.listChildren(103L, null, null, null, null))
             .isInstanceOf(BusinessException.class)
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
             .isEqualTo(ErrorCode.NOT_FOUND);
@@ -205,10 +232,25 @@ class VfsTreeServiceImplTest {
         assertThat(detail.id()).isEqualTo(7L);
         assertThat(detail.name()).isEqualTo("spec.pdf");
         assertThat(detail.fileSize()).isEqualTo(2048L);
+
+        VirtualNode docsDir = dirEntity(10L, 0L, "docs", "/docs", VirtualNodeStatus.ACTIVE);
+        VfsNodeProjection nestedFile = fileProjection(8L, 10L, "nested.pdf", "/docs/nested.pdf", 1024L, BASE_TIME);
+        when(virtualNodeMapper.selectActiveNodeWithMetaById(8L)).thenReturn(nestedFile);
+        when(virtualNodeMapper.selectActiveAncestors(10L)).thenReturn(List.of(docsDir));
+        assertThat(vfsTreeService.getNodeDetail(8L).id()).isEqualTo(8L);
+
+        VfsNodeProjection orphanFile = fileProjection(9L, 20L, "orphan.pdf", "/gone/sub/orphan.pdf", 512L, BASE_TIME);
+        VirtualNode orphanParent = dirEntity(20L, 19L, "sub", "/gone/sub", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectActiveNodeWithMetaById(9L)).thenReturn(orphanFile);
+        when(virtualNodeMapper.selectActiveAncestors(20L)).thenReturn(List.of(orphanParent));
+        assertThatThrownBy(() -> vfsTreeService.getNodeDetail(9L))
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.NOT_FOUND);
     }
 
     /**
-     * 验证根目录与嵌套目录创建成功，且嵌套目录创建时执行 {@code FOR SHARE} 锁行校验
+     * 验证根目录与嵌套目录创建成功，且嵌套目录创建时按主键升序加锁复核非单调 ID 祖先链
      */
     @Test
     void shouldCreateRootAndNestedDirectoriesWithParentShareLock() {
@@ -227,24 +269,25 @@ class VfsTreeServiceImplTest {
         assertThat(rootCreated.logicalPath()).isEqualTo("/docs");
         assertThat(rootCreated.fileSize()).isNull();
 
-        VirtualNode parent = dirEntity(10L, 0L, "docs", "/docs", VirtualNodeStatus.ACTIVE);
-        when(virtualNodeMapper.selectByIdForShare(10L)).thenReturn(parent);
-        when(virtualNodeMapper.selectActiveByParentIdAndName(10L, "2026")).thenReturn(null);
+        VirtualNode grandParent = dirEntity(10L, 0L, "docs", "/docs", VirtualNodeStatus.ACTIVE);
+        VirtualNode parent = dirEntity(5L, 10L, "2026", "/docs/2026", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectActiveAncestorsForShare(5L)).thenReturn(List.of(parent, grandParent));
+        when(virtualNodeMapper.selectActiveByParentIdAndName(5L, "q1")).thenReturn(null);
         doAnswer(invocation -> {
             VirtualNode inserted = invocation.getArgument(0);
             inserted.setId(11L);
             return 1;
         }).when(virtualNodeMapper).insert(any(VirtualNode.class));
 
-        VfsNodeResponse nestedCreated = vfsTreeService.createDirectory(new VfsMkdirRequest(10L, "2026"));
-        verify(virtualNodeMapper).selectByIdForShare(10L);
+        VfsNodeResponse nestedCreated = vfsTreeService.createDirectory(new VfsMkdirRequest(5L, "q1"));
+        verify(virtualNodeMapper).selectActiveAncestorsForShare(5L);
         assertThat(nestedCreated.id()).isEqualTo(11L);
-        assertThat(nestedCreated.parentId()).isEqualTo(10L);
-        assertThat(nestedCreated.logicalPath()).isEqualTo("/docs/2026");
+        assertThat(nestedCreated.parentId()).isEqualTo(5L);
+        assertThat(nestedCreated.logicalPath()).isEqualTo("/docs/2026/q1");
     }
 
     /**
-     * 验证新建目录的空请求、父节点异常、超长路径、预检重名与并发唯一索引冲突语义
+     * 验证新建目录的空请求、父节点与祖先链异常、超长路径、预检重名与并发唯一索引冲突语义
      */
     @Test
     void shouldHandleCreateDirectoryValidationAndConflictErrors() {
@@ -253,7 +296,7 @@ class VfsTreeServiceImplTest {
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
             .isEqualTo(ErrorCode.BAD_REQUEST);
 
-        when(virtualNodeMapper.selectByIdForShare(88L)).thenReturn(null);
+        when(virtualNodeMapper.selectActiveAncestorsForShare(88L)).thenReturn(List.of());
         assertThatThrownBy(() -> vfsTreeService.createDirectory(new VfsMkdirRequest(88L, "sub")))
             .isInstanceOf(BusinessException.class)
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
@@ -266,7 +309,7 @@ class VfsTreeServiceImplTest {
         fileParent.setName("a.txt");
         fileParent.setLogicalPath("/a.txt");
         fileParent.setStatus(VirtualNodeStatus.ACTIVE);
-        when(virtualNodeMapper.selectByIdForShare(89L)).thenReturn(fileParent);
+        when(virtualNodeMapper.selectActiveAncestorsForShare(89L)).thenReturn(List.of(fileParent));
         assertThatThrownBy(() -> vfsTreeService.createDirectory(new VfsMkdirRequest(89L, "sub")))
             .isInstanceOf(BusinessException.class)
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
@@ -275,11 +318,34 @@ class VfsTreeServiceImplTest {
         VirtualNode deepParent = dirEntity(
             90L, 0L, "deep", "/" + "p".repeat(VfsPathSupport.MAX_LOGICAL_PATH_LENGTH - 5), VirtualNodeStatus.ACTIVE
         );
-        when(virtualNodeMapper.selectByIdForShare(90L)).thenReturn(deepParent);
+        when(virtualNodeMapper.selectActiveAncestorsForShare(90L)).thenReturn(List.of(deepParent));
         assertThatThrownBy(() -> vfsTreeService.createDirectory(new VfsMkdirRequest(90L, "abcdef")))
             .isInstanceOf(BusinessException.class)
             .extracting(ex -> ((BusinessException) ex).getErrorCode())
             .isEqualTo(ErrorCode.BAD_REQUEST);
+
+        VirtualNode orphanParent = dirEntity(91L, 900L, "orphan", "/missing/orphan", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectActiveAncestorsForShare(91L)).thenReturn(List.of(orphanParent));
+        assertThatThrownBy(() -> vfsTreeService.createDirectory(new VfsMkdirRequest(91L, "sub")))
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.NOT_FOUND);
+
+        VirtualNode recycledAncestor = dirEntity(920L, 0L, "old", "/old", VirtualNodeStatus.RECYCLED);
+        VirtualNode parentUnderRecycled = dirEntity(92L, 920L, "sub", "/old/sub", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectActiveAncestorsForShare(92L))
+            .thenReturn(List.of(parentUnderRecycled, recycledAncestor));
+        assertThatThrownBy(() -> vfsTreeService.createDirectory(new VfsMkdirRequest(92L, "leaf")))
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.NOT_FOUND);
+
+        VirtualNode parentUnderFile = dirEntity(93L, 89L, "sub", "/a.txt/sub", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectActiveAncestorsForShare(93L)).thenReturn(List.of(fileParent, parentUnderFile));
+        assertThatThrownBy(() -> vfsTreeService.createDirectory(new VfsMkdirRequest(93L, "leaf")))
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.NOT_FOUND);
 
         VirtualNode existing = dirEntity(12L, 0L, "dup", "/dup", VirtualNodeStatus.ACTIVE);
         when(virtualNodeMapper.selectActiveByParentIdAndName(0L, "dup")).thenReturn(existing);

@@ -2,6 +2,10 @@ package com.multiclouddrive.vfs;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.multiclouddrive.common.api.ErrorCode;
+import com.multiclouddrive.common.exception.BusinessException;
+import com.multiclouddrive.vfs.dto.VfsMkdirRequest;
+import com.multiclouddrive.vfs.service.VfsTreeService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,7 +21,14 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -70,6 +81,12 @@ class VfsTreeIntegrationTest {
      */
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    /**
+     * VFS 目录树服务
+     */
+    @Autowired
+    private VfsTreeService vfsTreeService;
 
     /**
      * 用例执行前清理残留测试数据
@@ -145,10 +162,108 @@ class VfsTreeIntegrationTest {
         long recreatedDocsId = createDirectory(yearDirId, "docs");
         assertThat(recreatedDocsId).isNotEqualTo(docsDirId);
 
-        // 模拟顶层父目录进入回收站但子目录仍为 ACTIVE，验证递归 CTE 祖先链完整性校验
+        // 模拟顶层父目录进入回收站但子目录仍为 ACTIVE，验证全部 VFS 接口的祖先链隔离口径一致
         jdbcTemplate.update("UPDATE virtual_node SET status = 'RECYCLED' WHERE id = ?", rootDirId);
         mockMvc.perform(get(VFS_API + "/children").param("parentId", String.valueOf(yearDirId)))
             .andExpect(status().isNotFound());
+        String afterRecycleDirsJson = mockMvc.perform(get(VFS_API + "/directories"))
+            .andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsString();
+        JsonNode afterRecycleDirs = objectMapper.readTree(afterRecycleDirsJson).path("data");
+        assertThat(afterRecycleDirs.findValuesAsText("logicalPath")).doesNotContain(
+            "/" + TEST_PREFIX + "root",
+            "/" + TEST_PREFIX + "root/2026",
+            "/" + TEST_PREFIX + "root/2026/docs"
+        );
+        mockMvc.perform(get(VFS_API + "/nodes/{nodeId}", yearDirId))
+            .andExpect(status().isNotFound());
+        mockMvc.perform(get(VFS_API + "/nodes/{nodeId}", recreatedDocsId))
+            .andExpect(status().isNotFound());
+        String mkdirUnderRecycledBody = objectMapper.writeValueAsString(Map.of("parentId", yearDirId, "name", "sub"));
+        mockMvc.perform(post(VFS_API + "/mkdir")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(mkdirUnderRecycledBody))
+            .andExpect(status().isNotFound());
+    }
+
+    /**
+     * 验证超过 256 层深度的合法嵌套目录仍可正常浏览面包屑与查询节点详情
+     *
+     * @throws Exception MockMvc 或序列化异常
+     */
+    @Test
+    void shouldBrowseAndInspectDirectoriesDeeperThan256Levels() throws Exception {
+        long currentId = vfsTreeService.createDirectory(new VfsMkdirRequest(0L, TEST_PREFIX + "deep")).id();
+        for (int level = 1; level < 260; level++) {
+            currentId = vfsTreeService.createDirectory(new VfsMkdirRequest(currentId, "a")).id();
+        }
+
+        mockMvc.perform(get(VFS_API + "/children").param("parentId", String.valueOf(currentId)))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.breadcrumbs.length()").value(261));
+        mockMvc.perform(get(VFS_API + "/nodes/{nodeId}", currentId))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.id").value(currentId));
+    }
+
+    /**
+     * 验证双线程并发建同名目录命中 PostgreSQL 唯一索引 {@code 23505} 并正确映射为 {@code 409 Conflict}
+     *
+     * @throws Exception 线程调度或并发异常
+     */
+    @Test
+    void shouldHandleConcurrentMkdirUniqueViolationAsConflict() throws Exception {
+        long parentId = vfsTreeService.createDirectory(new VfsMkdirRequest(0L, TEST_PREFIX + "race")).id();
+        AtomicInteger threadIndex = new AtomicInteger(1);
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            2,
+            2,
+            0L,
+            TimeUnit.MILLISECONDS,
+            new LinkedBlockingQueue<>(),
+            runnable -> new Thread(runnable, "vfs-mkdir-race-" + threadIndex.getAndIncrement())
+        );
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<Integer>> futures = List.of(
+                executor.submit(() -> runConcurrentMkdir(parentId, "same", ready, start)),
+                executor.submit(() -> runConcurrentMkdir(parentId, "same", ready, start))
+            );
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            List<Integer> outcomes = List.of(
+                futures.get(0).get(10, TimeUnit.SECONDS),
+                futures.get(1).get(10, TimeUnit.SECONDS)
+            );
+            assertThat(outcomes).containsExactlyInAnyOrder(200, 409);
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+
+        Integer activeCount = jdbcTemplate.queryForObject(
+            "SELECT COUNT(*) FROM virtual_node WHERE parent_id = ? AND name = ? AND status = 'ACTIVE'",
+            Integer.class,
+            parentId,
+            "same"
+        );
+        assertThat(activeCount).isEqualTo(1);
+    }
+
+    private int runConcurrentMkdir(long parentId, String name, CountDownLatch ready, CountDownLatch start)
+        throws InterruptedException {
+        ready.countDown();
+        start.await(5, TimeUnit.SECONDS);
+        try {
+            vfsTreeService.createDirectory(new VfsMkdirRequest(parentId, name));
+            return 200;
+        } catch (BusinessException ex) {
+            if (ex.getErrorCode() == ErrorCode.CONFLICT) {
+                return 409;
+            }
+            throw ex;
+        }
     }
 
     /**
