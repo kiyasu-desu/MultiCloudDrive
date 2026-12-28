@@ -55,3 +55,11 @@ mcd:
       default-log-limit: 20
       max-log-limit: 100
       pool-size: 1
+  vfs:
+    router:
+      capacity-weight: 0.5
+      priority-weight: 0.3
+      latency-weight: 0.2
+      latency-baseline-ms: 2000
+      default-latency-ms: 500
+      unknown-capacity-ratio: 0.5
