@@ -1,6 +1,6 @@
 spring:
   datasource:
-    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:${MCD_PG_PORT:15432}}/${DB_NAME:${POSTGRES_DB:multiclouddrive}}
+    url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:${MCD_PG_PORT:15432}}/${TEST_DB_NAME:multiclouddrive_test}
     username: ${DB_USER:${POSTGRES_USER:mcd}}
     password: ${DB_PASSWORD:${POSTGRES_PASSWORD:mcd_dev_change_me}}
   flyway:
