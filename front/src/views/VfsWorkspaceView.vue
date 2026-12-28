@@ -17,7 +17,8 @@ import {
   Search,
   Tickets,
   Upload,
-  VideoCamera
+  VideoCamera,
+  View
 } from '@element-plus/icons-vue'
 import {ApiError} from '@/api/http'
 import {
@@ -32,6 +33,7 @@ import {
   type VirtualNodeType
 } from '@/api/vfs'
 import VfsMoveDialog from '@/components/vfs/VfsMoveDialog.vue'
+import VfsPreviewDialog from '@/components/vfs/VfsPreviewDialog.vue'
 import VfsUploadDialog from '@/components/vfs/VfsUploadDialog.vue'
 import {
   HEALTH_STATUS_META,
@@ -99,6 +101,9 @@ const movingNodes = ref<VfsNodeResponse[]>([])
 
 const uploadVisible = ref(false)
 
+const previewVisible = ref(false)
+const previewNode = ref<VfsNodeResponse | null>(null)
+
 let loadSeq = 0
 let searchDebounceTimer: number | null = null
 
@@ -156,6 +161,16 @@ function getDownloadDisabledReason(row: VfsNodeResponse): string {
     return '所属存储源当前离线，无法下载'
   }
   return `下载 ${row.name}`
+}
+
+function getPreviewDisabledReason(row: VfsNodeResponse): string {
+  if (row.storageHealthStatus === 'DISABLED') {
+    return '所属存储源已停用，无法预览'
+  }
+  if (row.storageHealthStatus === 'OFFLINE') {
+    return '所属存储源当前离线，无法预览'
+  }
+  return `预览 ${row.name}`
 }
 
 function clearSearchTimer() {
@@ -237,7 +252,9 @@ function clearSelection() {
 function handleRowDoubleClick(row: VfsNodeResponse) {
   if (row.nodeType === 'DIR') {
     navigateToDirectory(row.id)
+    return
   }
+  openPreviewDialog(row)
 }
 
 function openMkdirDialog() {
@@ -349,6 +366,11 @@ function handleFileUploaded() {
   void loadChildren()
 }
 
+function openPreviewDialog(row: VfsNodeResponse) {
+  previewNode.value = row
+  previewVisible.value = true
+}
+
 watch(
   () => route.query.dir,
   (rawDir) => {
@@ -379,7 +401,7 @@ onBeforeUnmount(() => {
       <div>
         <h1 class="page-title">VFS 统一文件工作台</h1>
         <p class="page-subtitle">
-          跨存储源统一逻辑目录视图，支持新建目录、重命名、防成环批量移动与原生流式下载。
+          跨存储源统一逻辑目录视图，支持智能上传、在线流式预览、重命名、防成环批量移动与原生流式下载。
         </p>
       </div>
       <div class="header-actions">
@@ -600,9 +622,15 @@ onBeforeUnmount(() => {
                   >
                     {{ row.name }}
                   </button>
-                  <span v-else class="node-name-text" :title="row.name">
+                  <button
+                    v-else
+                    type="button"
+                    class="node-name-button is-file"
+                    :title="row.name"
+                    @click="openPreviewDialog(row)"
+                  >
                     {{ row.name }}
-                  </span>
+                  </button>
                   <div class="cell-sub">
                     {{ getFileCategoryLabel(classifyVfsNode(row)) }}
                     <template v-if="row.nodeType === 'FILE' && row.mimeType">
@@ -653,7 +681,7 @@ onBeforeUnmount(() => {
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" width="210" fixed="right">
+          <el-table-column label="操作" width="265" fixed="right">
             <template #default="{ row }">
               <div class="row-actions">
                 <el-button
@@ -667,19 +695,32 @@ onBeforeUnmount(() => {
                 >
                   打开
                 </el-button>
-                <el-button
-                  v-else
-                  link
-                  type="primary"
-                  native-type="button"
-                  :icon="Download"
-                  :disabled="isDownloadDisabled(row)"
-                  :title="getDownloadDisabledReason(row)"
-                  :aria-label="getDownloadDisabledReason(row)"
-                  @click="handleDownload(row)"
-                >
-                  下载
-                </el-button>
+                <template v-else>
+                  <el-button
+                    link
+                    type="primary"
+                    native-type="button"
+                    :icon="View"
+                    :disabled="isDownloadDisabled(row)"
+                    :title="getPreviewDisabledReason(row)"
+                    :aria-label="getPreviewDisabledReason(row)"
+                    @click="openPreviewDialog(row)"
+                  >
+                    预览
+                  </el-button>
+                  <el-button
+                    link
+                    type="primary"
+                    native-type="button"
+                    :icon="Download"
+                    :disabled="isDownloadDisabled(row)"
+                    :title="getDownloadDisabledReason(row)"
+                    :aria-label="getDownloadDisabledReason(row)"
+                    @click="handleDownload(row)"
+                  >
+                    下载
+                  </el-button>
+                </template>
                 <el-button
                   link
                   type="primary"
@@ -805,6 +846,11 @@ onBeforeUnmount(() => {
       :parent-id="currentParentId"
       :current-path="currentPath"
       @uploaded="handleFileUploaded"
+    />
+
+    <VfsPreviewDialog
+      v-model="previewVisible"
+      :node="previewNode"
     />
   </section>
 </template>
@@ -1033,6 +1079,10 @@ onBeforeUnmount(() => {
   outline: 2px solid var(--mcd-accent);
   outline-offset: 2px;
   border-radius: 3px;
+}
+
+.node-name-button.is-file {
+  font-weight: 500;
 }
 
 .node-name-text {
