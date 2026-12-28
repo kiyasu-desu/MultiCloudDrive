@@ -7,6 +7,7 @@ services:
       - "${MCD_PG_PORT:-15432}:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-multiclouddrive}
+      TEST_DB_NAME: ${TEST_DB_NAME:-multiclouddrive_test}
       POSTGRES_USER: ${POSTGRES_USER:-mcd}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mcd_dev_change_me}
       TZ: Asia/Shanghai
