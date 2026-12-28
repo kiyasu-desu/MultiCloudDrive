@@ -16,6 +16,7 @@ import {
   Refresh,
   Search,
   Tickets,
+  Upload,
   VideoCamera
 } from '@element-plus/icons-vue'
 import {ApiError} from '@/api/http'
@@ -31,6 +32,7 @@ import {
   type VirtualNodeType
 } from '@/api/vfs'
 import VfsMoveDialog from '@/components/vfs/VfsMoveDialog.vue'
+import VfsUploadDialog from '@/components/vfs/VfsUploadDialog.vue'
 import {
   HEALTH_STATUS_META,
   formatBytes,
@@ -94,6 +96,8 @@ const renameSubmitting = ref(false)
 
 const moveVisible = ref(false)
 const movingNodes = ref<VfsNodeResponse[]>([])
+
+const uploadVisible = ref(false)
 
 let loadSeq = 0
 let searchDebounceTimer: number | null = null
@@ -337,6 +341,14 @@ function handleDownload(row: VfsNodeResponse) {
   triggerFileDownload(row.id, row.name)
 }
 
+function openUploadDialog() {
+  uploadVisible.value = true
+}
+
+function handleFileUploaded() {
+  void loadChildren()
+}
+
 watch(
   () => route.query.dir,
   (rawDir) => {
@@ -371,7 +383,10 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="header-actions">
-        <el-button type="primary" native-type="button" :icon="FolderAdd" @click="openMkdirDialog">
+        <el-button type="primary" native-type="button" :icon="Upload" @click="openUploadDialog">
+          上传文件
+        </el-button>
+        <el-button native-type="button" :icon="FolderAdd" @click="openMkdirDialog">
           新建目录
         </el-button>
         <el-button
@@ -527,11 +542,16 @@ onBeforeUnmount(() => {
 
       <el-empty
         v-if="!loading && !loadError && items.length === 0 && !hasActiveFilters"
-        description="当前目录为空，可点击「新建目录」或前往存储源页执行存量扫描纳管。"
+        description="当前目录为空，可上传文件、新建目录或前往存储源页执行存量扫描纳管。"
       >
-        <el-button type="primary" native-type="button" :icon="FolderAdd" @click="openMkdirDialog">
-          新建目录
-        </el-button>
+        <div class="empty-actions">
+          <el-button type="primary" native-type="button" :icon="Upload" @click="openUploadDialog">
+            上传文件
+          </el-button>
+          <el-button native-type="button" :icon="FolderAdd" @click="openMkdirDialog">
+            新建目录
+          </el-button>
+        </div>
       </el-empty>
 
       <el-empty
@@ -779,6 +799,13 @@ onBeforeUnmount(() => {
       :current-parent-id="currentParentId"
       @moved="handleMoved"
     />
+
+    <VfsUploadDialog
+      v-model="uploadVisible"
+      :parent-id="currentParentId"
+      :current-path="currentPath"
+      @uploaded="handleFileUploaded"
+    />
   </section>
 </template>
 
@@ -935,6 +962,13 @@ onBeforeUnmount(() => {
 .error-actions {
   margin-block-start: 8px;
   display: flex;
+  gap: 8px;
+}
+
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
 }
 
