@@ -11,11 +11,15 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.stream.Collectors;
@@ -41,6 +45,26 @@ public class GlobalExceptionHandler {
      * 字段约束或长度非法对外提示文案
      */
     private static final String INVALID_DATA_INTEGRITY_MESSAGE = "提交的数据不符合约束要求，请检查后重试";
+
+    /**
+     * 上传文件超过大小上限对外提示文案
+     */
+    private static final String PAYLOAD_TOO_LARGE_CLIENT_MESSAGE = "上传文件大小超出系统允许上限";
+
+    /**
+     * 缺失 multipart 文件分片参数对外提示文案
+     */
+    private static final String MISSING_FILE_PART_MESSAGE = "上传请求缺少必需的文件分片参数";
+
+    /**
+     * multipart 请求格式非法对外提示文案
+     */
+    private static final String INVALID_MULTIPART_MESSAGE = "文件上传请求格式非法或传输中断，请检查 multipart/form-data 请求";
+
+    /**
+     * 不支持的请求媒体类型对外提示文案
+     */
+    private static final String UNSUPPORTED_MEDIA_TYPE_MESSAGE = "请求 Content-Type 不受支持，请检查接口媒体类型要求";
 
     @ExceptionHandler(BusinessException.class)
     public ResponseEntity<ApiResponse<Void>> handleBusinessException(BusinessException ex) {
@@ -94,6 +118,62 @@ public class GlobalExceptionHandler {
         return ResponseEntity
             .status(ErrorCode.NOT_FOUND.getHttpStatus())
             .body(ApiResponse.fail(ErrorCode.NOT_FOUND, "请求的资源不存在"));
+    }
+
+    /**
+     * 拦截上传文件体积超限异常，返回 HTTP 413 统一响应
+     *
+     * @param ex 上传体积超限异常
+     * @return HTTP 413 错误响应
+     */
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMaxUploadSizeExceeded(MaxUploadSizeExceededException ex) {
+        log.warn("上传文件超过体积上限: maxUploadSize={}", ex.getMaxUploadSize());
+        return ResponseEntity
+            .status(ErrorCode.PAYLOAD_TOO_LARGE.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.PAYLOAD_TOO_LARGE, PAYLOAD_TOO_LARGE_CLIENT_MESSAGE));
+    }
+
+    /**
+     * 拦截缺失必需 multipart 文件分片异常，返回 HTTP 400 统一响应
+     *
+     * @param ex 缺失分片异常
+     * @return HTTP 400 错误响应
+     */
+    @ExceptionHandler(MissingServletRequestPartException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMissingServletRequestPart(MissingServletRequestPartException ex) {
+        log.warn("上传请求缺失必需分片: partName={}", ex.getRequestPartName());
+        return ResponseEntity
+            .status(ErrorCode.BAD_REQUEST.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, MISSING_FILE_PART_MESSAGE));
+    }
+
+    /**
+     * 拦截非法 multipart 请求或传输中断异常，返回 HTTP 400 统一响应
+     *
+     * @param ex multipart 解析或传输异常
+     * @return HTTP 400 错误响应
+     */
+    @ExceptionHandler(MultipartException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMultipartException(MultipartException ex) {
+        log.warn("文件上传请求解析失败: type={}, message={}", ex.getClass().getSimpleName(), ex.getMessage());
+        return ResponseEntity
+            .status(ErrorCode.BAD_REQUEST.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, INVALID_MULTIPART_MESSAGE));
+    }
+
+    /**
+     * 拦截不受支持的请求媒体类型异常，返回 HTTP 400 统一响应
+     *
+     * @param ex 媒体类型不支持异常
+     * @return HTTP 400 错误响应
+     */
+    @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMediaTypeNotSupported(HttpMediaTypeNotSupportedException ex) {
+        log.warn("请求媒体类型不受支持: contentType={}", ex.getContentType());
+        return ResponseEntity
+            .status(ErrorCode.BAD_REQUEST.getHttpStatus())
+            .body(ApiResponse.fail(ErrorCode.BAD_REQUEST, UNSUPPORTED_MEDIA_TYPE_MESSAGE));
     }
 
     /**
