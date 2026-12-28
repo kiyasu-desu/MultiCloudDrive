@@ -13,6 +13,8 @@ import {
   sourceToFormState,
   summarizeSourceLocation,
   validateEndpointUrl,
+  validateLocalBasePath,
+  validateRelativeStoragePath,
   validateSourceForm
 } from '../storageSource'
 
@@ -106,6 +108,10 @@ describe('quota unit lossless conversion', () => {
       expect(quotaInputToBytes(input.value, input.unit)).toBe(raw)
     }
     expect(quotaInputToBytes(null, 'GB')).toBeNull()
+    expect(quotaInputToBytes(undefined, 'GB')).toBeNull()
+    expect(quotaInputToBytes(0, 'TB')).toBe(0)
+    expect(quotaInputToBytes(1.5, 'KB')).toBe(1536)
+    expect(quotaInputToBytes(1.2, 'B')).toBe(1)
   })
 })
 
@@ -133,6 +139,8 @@ describe('validateEndpointUrl', () => {
     expect(validateEndpointUrl('http://127.0.0.1:9000', 'S3')).toBeNull()
     expect(validateEndpointUrl('https://s3.example.com/', 'S3')).toBeNull()
     expect(validateEndpointUrl('http://127.0.0.1:5244/dav/LocalTest', 'WEBDAV')).toBeNull()
+    expect(validateEndpointUrl('http://[::1]:9000', 'S3')).toBeNull()
+    expect(validateEndpointUrl('https://[2001:db8::1]/dav', 'WEBDAV')).toBeNull()
   })
 
   it('rejects S3 subpaths, embedded credentials, query/fragment, unsupported schemes, and invalid ports', () => {
@@ -144,6 +152,47 @@ describe('validateEndpointUrl', () => {
     expect(validateEndpointUrl('ftp://127.0.0.1:21', 'WEBDAV')).toContain('HTTP 或 HTTPS')
     expect(validateEndpointUrl('http://127.0.0.1:0', 'S3')).toContain('端口')
     expect(validateEndpointUrl('http://127.0.0.1:70000', 'WEBDAV')).toContain('端口')
+    expect(validateEndpointUrl('http://[::1]:70000', 'S3')).toContain('端口')
+    expect(validateEndpointUrl('http://127.0.0.1:9000/my path', 'WEBDAV')).toContain('格式非法')
+    expect(validateEndpointUrl('http://127.0.0.1:9000\t/dav', 'WEBDAV')).toContain('格式非法')
+    expect(validateEndpointUrl('http://127.0.0.1:9000\\dav', 'WEBDAV')).toContain('格式非法')
+  })
+})
+
+describe('validateLocalBasePath and validateRelativeStoragePath', () => {
+  it('validates local basePath boundaries and C1 control characters', () => {
+    expect(validateLocalBasePath('./data')).toBeNull()
+    expect(validateLocalBasePath('D:\\storage')).toBeNull()
+    expect(validateLocalBasePath('/data/\u0085bad')).toContain('控制字符')
+    expect(validateLocalBasePath('/' + 'a'.repeat(512))).toContain('512')
+    expect(validateLocalBasePath('.')).toContain('不能归一化为空路径')
+    expect(validateLocalBasePath('./')).toContain('不能归一化为空路径')
+    expect(validateLocalBasePath('.\\')).toContain('不能归一化为空路径')
+    expect(validateLocalBasePath('./.')).toContain('不能归一化为空路径')
+  })
+
+  it('validates remote basePath and scan prefix segments consistently with backend', () => {
+    expect(validateRelativeStoragePath('', '扫描前缀')).toBeNull()
+    expect(validateRelativeStoragePath('/', '扫描前缀')).toBeNull()
+    expect(validateRelativeStoragePath('docs/', '扫描前缀')).toBeNull()
+    expect(validateRelativeStoragePath('/docs/sub', '基准路径', {enforceLeadingSlashLength: true})).toBeNull()
+    expect(
+      validateRelativeStoragePath('/' + 'a'.repeat(511), '基准路径', {enforceLeadingSlashLength: true})
+    ).toBeNull()
+
+    expect(validateRelativeStoragePath('docs/\u0085bad', '扫描前缀')).toContain('控制字符')
+    expect(validateRelativeStoragePath('C:/docs', '扫描前缀')).toContain('盘符前缀')
+    expect(validateRelativeStoragePath('docs/C:/sub', '扫描前缀')).toContain('盘符前缀')
+    expect(validateRelativeStoragePath('//share/docs', '扫描前缀')).toContain('双斜杠')
+    expect(validateRelativeStoragePath('docs//a', '扫描前缀')).toContain('空路径段')
+    expect(validateRelativeStoragePath('docs//', '扫描前缀')).toContain('空路径段')
+    expect(validateRelativeStoragePath('./docs', '扫描前缀')).toContain('穿越段')
+    expect(validateRelativeStoragePath('docs/../secret', '扫描前缀')).toContain('穿越段')
+    expect(
+      validateRelativeStoragePath('a'.repeat(512), '基准路径', {enforceLeadingSlashLength: true})
+    ).toContain('512')
+    expect(validateRelativeStoragePath('a'.repeat(512), '扫描前缀')).toBeNull()
+    expect(validateRelativeStoragePath('a'.repeat(513), '扫描前缀')).toContain('512')
   })
 })
 
@@ -158,6 +207,25 @@ describe('validateSourceForm', () => {
     const saveErrors = validateSourceForm(form, 'create', undefined, 'save')
     expect(saveErrors.name).toBeTruthy()
     expect(saveErrors.priorityWeight).toBeTruthy()
+  })
+
+  it('rejects negative and overflowing quota values while allowing null and zero', () => {
+    const form = createDefaultSourceForm('LOCAL')
+    form.name = '配额边界'
+    form.basePath = '/data/mcd'
+
+    form.quotaValue = null
+    expect(validateSourceForm(form, 'create')).toEqual({})
+
+    form.quotaValue = 0
+    expect(validateSourceForm(form, 'create')).toEqual({})
+
+    form.quotaValue = -1
+    expect(validateSourceForm(form, 'create').quotaValue).toContain('不能小于 0')
+
+    form.quotaValue = 10000
+    form.quotaUnit = 'TB'
+    expect(validateSourceForm(form, 'create').quotaValue).toContain('安全整数')
   })
 
   it('rejects control characters in LOCAL basePath', () => {
@@ -221,6 +289,17 @@ describe('validateSourceForm', () => {
     expect(validateSourceForm(form, 'edit', anonCtx).password).toBe(
       '启用 WebDAV 认证用户名时请同时提供对应密码'
     )
+  })
+
+  it('validates remote basePath traversal segments and normalized leading-slash length in form', () => {
+    const form = createDefaultSourceForm('WEBDAV')
+    form.name = 'WebDAV 路径校验'
+    form.endpoint = 'http://127.0.0.1:5244/dav'
+    form.basePath = 'docs/../escape'
+    expect(validateSourceForm(form, 'create').basePath).toContain('穿越段')
+
+    form.basePath = 'a'.repeat(512)
+    expect(validateSourceForm(form, 'create').basePath).toContain('512')
   })
 })
 

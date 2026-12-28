@@ -69,8 +69,16 @@ export const MAX_BASE_PATH_LENGTH = 512
 const BYTES_PER_UNIT = 1024
 const MIN_PORT = 1
 const MAX_PORT = 65535
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F-\u009F]/
+const DRIVE_PREFIX_PATTERN = /^[A-Za-z]:/
+const ENDPOINT_FORBIDDEN_CHAR_PATTERN = /[\s\\]/
+const EMPTY_NORMALIZED_LOCAL_PATH_PATTERN = /^\.(\/+\.)*$/
 const SCHEME_AUTHORITY_SEPARATOR = '://'
+
+export interface RelativeStoragePathOptions {
+  enforceLeadingSlashLength?: boolean
+  maxLength?: number
+}
 
 export const QUOTA_UNIT_MULTIPLIERS: Record<QuotaUnit, number> = {
   B: 1,
@@ -323,8 +331,71 @@ export function validateLocalBasePath(rawBasePath: string): string | null {
   if (CONTROL_CHAR_PATTERN.test(rawBasePath)) {
     return '本地存储源基准目录包含非法控制字符'
   }
-  if (rawBasePath.trim().length > MAX_BASE_PATH_LENGTH) {
+  const trimmed = rawBasePath.trim()
+  if (trimmed.length > MAX_BASE_PATH_LENGTH) {
     return `基准路径长度不能超过 ${MAX_BASE_PATH_LENGTH} 个字符`
+  }
+  const slashNormalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (EMPTY_NORMALIZED_LOCAL_PATH_PATTERN.test(slashNormalized)) {
+    return '本地存储源基准目录不能归一化为空路径，请填写具体目录路径'
+  }
+  return null
+}
+
+/**
+ * 校验远端相对存储路径（S3/WebDAV basePath 或扫描前缀），与后端 StoragePathUtils 对齐
+ */
+export function validateRelativeStoragePath(
+  rawPath: string,
+  fieldLabel: string,
+  options: RelativeStoragePathOptions = {}
+): string | null {
+  if (!rawPath || rawPath.trim().length === 0) {
+    return null
+  }
+  const trimmed = rawPath.trim()
+  const maxLength = options.maxLength ?? MAX_BASE_PATH_LENGTH
+  if (!options.enforceLeadingSlashLength && trimmed.length > maxLength) {
+    return `${fieldLabel}长度不能超过 ${maxLength} 个字符`
+  }
+  if (trimmed === '/') {
+    return null
+  }
+  if (CONTROL_CHAR_PATTERN.test(trimmed)) {
+    return `${fieldLabel}包含非法控制字符`
+  }
+  if (DRIVE_PREFIX_PATTERN.test(trimmed)) {
+    return `${fieldLabel}不允许包含盘符前缀`
+  }
+  const converted = trimmed.replace(/\\/g, '/')
+  if (converted.startsWith('//')) {
+    return `${fieldLabel}不允许使用 UNC 或双斜杠开头路径`
+  }
+  let stripped = converted
+  if (stripped.startsWith('/')) {
+    stripped = stripped.slice(1)
+  }
+  if (stripped.endsWith('/')) {
+    stripped = stripped.slice(0, -1)
+  }
+  if (stripped.length > 0) {
+    for (const segment of stripped.split('/')) {
+      if (segment.length === 0) {
+        return `${fieldLabel}不允许包含空路径段`
+      }
+      if (segment === '.' || segment === '..') {
+        return `${fieldLabel}不允许包含相对目录穿越段`
+      }
+      if (DRIVE_PREFIX_PATTERN.test(segment)) {
+        return `${fieldLabel}不允许包含盘符前缀`
+      }
+    }
+  }
+  if (options.enforceLeadingSlashLength) {
+    const normalizedLength = stripped.length === 0 ? 1 : stripped.length + 1
+    if (normalizedLength > maxLength) {
+      return `${fieldLabel}长度不能超过 ${maxLength} 个字符`
+    }
   }
   return null
 }
@@ -338,6 +409,9 @@ export function validateEndpointUrl(rawEndpoint: string, sourceType: 'S3' | 'WEB
     return `${label} 端点地址不能为空`
   }
   const trimmed = rawEndpoint.trim()
+  if (CONTROL_CHAR_PATTERN.test(trimmed) || ENDPOINT_FORBIDDEN_CHAR_PATTERN.test(trimmed)) {
+    return `${label} 端点地址格式非法`
+  }
   const schemeSepIndex = trimmed.indexOf(SCHEME_AUTHORITY_SEPARATOR)
   if (schemeSepIndex < 0) {
     return `${label} 端点地址必须为合法的 HTTP 或 HTTPS URL`
@@ -443,8 +517,11 @@ export function validateSourceForm(
     errors.endpoint = endpointError
   }
 
-  if (form.basePath.trim().length > MAX_BASE_PATH_LENGTH) {
-    errors.basePath = `基准路径长度不能超过 ${MAX_BASE_PATH_LENGTH} 个字符`
+  const remotePathError = validateRelativeStoragePath(form.basePath, '基准路径', {
+    enforceLeadingSlashLength: true
+  })
+  if (remotePathError) {
+    errors.basePath = remotePathError
   }
 
   if (form.sourceType === 'S3') {

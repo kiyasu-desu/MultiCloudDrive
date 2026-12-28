@@ -24,6 +24,23 @@ export const http = axios.create({
   timeout: 15000
 })
 
+function resolveNetworkErrorMessage(
+  error: AxiosError<ApiResponse<unknown>>,
+  status: number
+): string {
+  const isTimeout =
+    error.code === 'ECONNABORTED' ||
+    error.code === 'ETIMEDOUT' ||
+    (status === 0 && typeof error.message === 'string' && error.message.toLowerCase().includes('timeout'))
+  if (isTimeout) {
+    return '请求超时，请检查后端服务状态或稍后重试'
+  }
+  if (error.code === 'ERR_NETWORK') {
+    return '网络连接失败，请确认后端服务已启动'
+  }
+  return error.message || '网络请求失败，请检查后端服务状态'
+}
+
 http.interceptors.response.use(
   (response) => {
     const payload = response.data as ApiResponse<unknown> | undefined
@@ -43,7 +60,7 @@ http.interceptors.response.use(
       )
     }
     const status = error.response?.status ?? 0
-    const message = error.message || '网络请求失败，请检查后端服务状态'
+    const message = resolveNetworkErrorMessage(error, status)
     return Promise.reject(new ApiError(status, message))
   }
 )

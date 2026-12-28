@@ -97,7 +97,7 @@ export interface StorageProbeResponse {
   latencyMs: number
   totalBytes: number | null
   usedBytes: number | null
-  message: string
+  message: string | null
   probedAt: string
 }
 
