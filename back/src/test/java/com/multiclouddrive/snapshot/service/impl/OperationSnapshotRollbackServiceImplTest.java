@@ -1,0 +1,215 @@
+package com.multiclouddrive.snapshot.service.impl;
+
+import com.multiclouddrive.common.api.ErrorCode;
+import com.multiclouddrive.common.exception.BusinessException;
+import com.multiclouddrive.snapshot.dto.SnapshotRollbackResponse;
+import com.multiclouddrive.snapshot.entity.OperationSnapshot;
+import com.multiclouddrive.snapshot.mapper.OperationSnapshotMapper;
+import com.multiclouddrive.snapshot.model.NodeLatestSnapshotProjection;
+import com.multiclouddrive.snapshot.model.NodeStateSnapshot;
+import com.multiclouddrive.snapshot.model.OperationType;
+import com.multiclouddrive.snapshot.model.SnapshotStatus;
+import com.multiclouddrive.vfs.entity.VirtualNode;
+import com.multiclouddrive.vfs.mapper.VirtualNodeMapper;
+import com.multiclouddrive.vfs.model.VirtualNodeStatus;
+import com.multiclouddrive.vfs.model.VirtualNodeType;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.time.Instant;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * {@link OperationSnapshotRollbackServiceImpl} 单元测试
+ */
+@ExtendWith(MockitoExtension.class)
+class OperationSnapshotRollbackServiceImplTest {
+
+    /**
+     * 模拟的操作快照 Mapper
+     */
+    @Mock
+    private OperationSnapshotMapper operationSnapshotMapper;
+
+    /**
+     * 模拟的虚拟节点 Mapper
+     */
+    @Mock
+    private VirtualNodeMapper virtualNodeMapper;
+
+    /**
+     * 待测回滚服务实现
+     */
+    @InjectMocks
+    private OperationSnapshotRollbackServiceImpl service;
+
+    /**
+     * 验证空白/不存在 404、已回滚 409 与未支持操作类型 400
+     */
+    @Test
+    void shouldRejectMissingRolledBackAndUnsupportedBatches() {
+        assertThatThrownBy(() -> service.rollbackBatch("  "))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.NOT_FOUND);
+
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("missing")).thenReturn(List.of());
+        assertThatThrownBy(() -> service.rollbackBatch("missing"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.NOT_FOUND);
+
+        OperationSnapshot rolled = snap(1L, "b-rb", OperationType.RENAME, 10L, SnapshotStatus.ROLLED_BACK,
+            state(VirtualNodeType.DIR, 0L, "a"), state(VirtualNodeType.DIR, 0L, "b"));
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-rb")).thenReturn(List.of(rolled));
+        assertThatThrownBy(() -> service.rollbackBatch("b-rb"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+
+        OperationSnapshot unsupported = snap(2L, "b-del", OperationType.SOFT_DELETE, 10L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.DIR, 0L, "a"), state(VirtualNodeType.DIR, 0L, "a"));
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-del")).thenReturn(List.of(unsupported));
+        assertThatThrownBy(() -> service.rollbackBatch("b-del"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.BAD_REQUEST);
+    }
+
+    /**
+     * 验证公共一致性校验拦截 PURGED、更新 COMMITTED 快照及状态不一致
+     */
+    @Test
+    void shouldRejectPurgedNewerSnapshotAndStateMismatch() {
+        OperationSnapshot s = snap(10L, "b-1", OperationType.RENAME, 10L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.FILE, 0L, "old.txt"), state(VirtualNodeType.FILE, 0L, "new.txt"));
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-1")).thenReturn(List.of(s));
+
+        VirtualNode purged = node(10L, 0L, VirtualNodeType.FILE, "new.txt", "/new.txt", VirtualNodeStatus.PURGED);
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection())).thenReturn(List.of(purged));
+        assertThatThrownBy(() -> service.rollbackBatch("b-1"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+
+        VirtualNode active = node(10L, 0L, VirtualNodeType.FILE, "new.txt", "/new.txt", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection())).thenReturn(List.of(active));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(10L, 11L)));
+        assertThatThrownBy(() -> service.rollbackBatch("b-1"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+
+        VirtualNode renamed = node(10L, 0L, VirtualNodeType.FILE, "other.txt", "/other.txt", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection())).thenReturn(List.of(renamed));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(10L, 10L)));
+        assertThatThrownBy(() -> service.rollbackBatch("b-1"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+    }
+
+    /**
+     * 验证 RENAME 目录级联回滚（按父目录实时路径重算）、重名冲突与并发标记行数不符
+     */
+    @Test
+    void shouldRollbackRenameWithLiveParentPathAndDetectConflicts() {
+        OperationSnapshot s = snap(20L, "b-ren", OperationType.RENAME, 2L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.DIR, 1L, "old"), state(VirtualNodeType.DIR, 1L, "new"));
+        VirtualNode parent = node(1L, 0L, VirtualNodeType.DIR, "p-renamed", "/p-renamed", VirtualNodeStatus.ACTIVE);
+        VirtualNode dir = node(2L, 1L, VirtualNodeType.DIR, "new", "/p-renamed/new", VirtualNodeStatus.ACTIVE);
+        VirtualNode child = node(3L, 2L, VirtualNodeType.FILE, "f.txt", "/p-renamed/new/f.txt", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-ren")).thenReturn(List.of(s));
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection())).thenReturn(List.of(parent, dir, child));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(2L, 20L)));
+        when(virtualNodeMapper.selectActiveDescendantIds(List.of(2L))).thenReturn(List.of(3L));
+        when(virtualNodeMapper.selectActiveByParentIdAndName(1L, "old")).thenReturn(null);
+        when(virtualNodeMapper.updateLocationAndPath(eq(2L), eq(1L), eq("old"), eq("/p-renamed/old"), any(Instant.class))).thenReturn(1);
+        when(virtualNodeMapper.updateLogicalPath(eq(3L), eq("/p-renamed/old/f.txt"), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-ren"), any(Instant.class))).thenReturn(1);
+
+        SnapshotRollbackResponse resp = service.rollbackBatch("b-ren");
+        assertThat(resp.restoredCount()).isEqualTo(1);
+        assertThat(resp.cascadedDescendantCount()).isEqualTo(1);
+        assertThat(resp.fallbackToRootCount()).isZero();
+        verify(virtualNodeMapper).updateLogicalPath(eq(3L), eq("/p-renamed/old/f.txt"), any(Instant.class));
+
+        when(virtualNodeMapper.selectActiveByParentIdAndName(1L, "old"))
+            .thenReturn(node(99L, 1L, VirtualNodeType.DIR, "old", "/p-renamed/old", VirtualNodeStatus.ACTIVE));
+        assertThatThrownBy(() -> service.rollbackBatch("b-ren"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+
+        when(virtualNodeMapper.selectActiveByParentIdAndName(1L, "old")).thenReturn(null);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-ren"), any(Instant.class))).thenReturn(0);
+        assertThatThrownBy(() -> service.rollbackBatch("b-ren"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+    }
+
+    /**
+     * 验证 MOVE 回滚原父目录失效自动回退根目录及成环拦截
+     */
+    @Test
+    void shouldFallbackToRootWhenOriginalParentMissingAndRejectCycle() {
+        OperationSnapshot s = snap(30L, "b-mv", OperationType.MOVE, 5L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.DIR, 9L, "docs"), state(VirtualNodeType.DIR, 2L, "docs"));
+        VirtualNode currentParent = node(2L, 0L, VirtualNodeType.DIR, "cur", "/cur", VirtualNodeStatus.ACTIVE);
+        VirtualNode dir = node(5L, 2L, VirtualNodeType.DIR, "docs", "/cur/docs", VirtualNodeStatus.ACTIVE);
+        VirtualNode child = node(6L, 5L, VirtualNodeType.DIR, "sub", "/cur/docs/sub", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-mv")).thenReturn(List.of(s));
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection()))
+            .thenReturn(List.of(currentParent, dir, child));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(5L, 30L)));
+        when(virtualNodeMapper.selectActiveDescendantIds(anyCollection())).thenReturn(List.of(6L));
+        when(virtualNodeMapper.selectActiveByParentIdAndName(0L, "docs")).thenReturn(null);
+        when(virtualNodeMapper.updateLocationAndPath(eq(5L), eq(0L), eq("docs"), eq("/docs"), any(Instant.class))).thenReturn(1);
+        when(virtualNodeMapper.updateLogicalPath(eq(6L), eq("/docs/sub"), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-mv"), any(Instant.class))).thenReturn(1);
+
+        SnapshotRollbackResponse resp = service.rollbackBatch("b-mv");
+        assertThat(resp.fallbackToRootCount()).isEqualTo(1);
+        assertThat(resp.cascadedDescendantCount()).isEqualTo(1);
+
+        VirtualNode cycleTarget = node(9L, 5L, VirtualNodeType.DIR, "inside", "/cur/docs/inside", VirtualNodeStatus.ACTIVE);
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection()))
+            .thenReturn(List.of(currentParent, dir, child, cycleTarget));
+        when(virtualNodeMapper.selectActiveDescendantIds(anyCollection())).thenReturn(List.of(6L, 9L));
+        assertThatThrownBy(() -> service.rollbackBatch("b-mv"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+    }
+
+    private OperationSnapshot snap(
+        Long id, String batchId, OperationType op, Long nodeId, SnapshotStatus status,
+        NodeStateSnapshot before, NodeStateSnapshot after
+    ) {
+        OperationSnapshot s = new OperationSnapshot();
+        s.setId(id);
+        s.setBatchId(batchId);
+        s.setOpType(op);
+        s.setTargetNodeId(nodeId);
+        s.setStatus(status);
+        s.setBeforeState(before);
+        s.setAfterState(after);
+        return s;
+    }
+
+    private NodeStateSnapshot state(VirtualNodeType type, Long parentId, String name) {
+        return new NodeStateSnapshot(type, parentId, name, "/" + name, VirtualNodeStatus.ACTIVE, null, null);
+    }
+
+    private VirtualNode node(Long id, Long parentId, VirtualNodeType type, String name, String path, VirtualNodeStatus status) {
+        VirtualNode n = new VirtualNode();
+        n.setId(id);
+        n.setParentId(parentId);
+        n.setNodeType(type);
+        n.setName(name);
+        n.setLogicalPath(path);
+        n.setStatus(status);
+        return n;
+    }
+
+    private NodeLatestSnapshotProjection latest(Long nodeId, Long snapshotId) {
+        NodeLatestSnapshotProjection p = new NodeLatestSnapshotProjection();
+        p.setTargetNodeId(nodeId);
+        p.setLatestSnapshotId(snapshotId);
+        return p;
+    }
+}
