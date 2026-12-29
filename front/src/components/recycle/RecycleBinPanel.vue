@@ -31,12 +31,14 @@ import RecycleRestoreTargetDialog from './RecycleRestoreTargetDialog.vue'
 import {
   formatPurgeMessage,
   formatRecycleDirectoryStats,
-  formatRestoreMessage
+  formatRestoreMessage,
+  hasWatchedFilterChanged,
+  isRecycleMutationBusy
 } from '@/utils/recycleSnapshot'
 import {
-  HEALTH_STATUS_META,
   formatBytes,
   formatDateTime,
+  getHealthStatusMeta,
   getStorageTypeShortLabel
 } from '@/utils/storageSource'
 import {classifyVfsNode, getFileCategoryLabel, type VfsFileCategory} from '@/utils/vfs'
@@ -115,6 +117,9 @@ const purgeOverflowCount = computed(() =>
 const purgeDialogTitle = computed(() =>
   purgeMode.value === 'empty' ? '清空虚拟回收站' : '彻底物理销毁'
 )
+const mutationBusy = computed(() =>
+  isRecycleMutationBusy(batchRestoring.value, restoringIdMap, purgeSubmitting.value)
+)
 
 function getCategoryIcon(category: VfsFileCategory) {
   switch (category) {
@@ -184,10 +189,16 @@ function handleSearchImmediate() {
 
 function handleResetFilters() {
   clearSearchTimer()
+  const willTriggerWatch = hasWatchedFilterChanged(
+    {nodeTypeFilter: nodeTypeFilter.value, sortKey: sortKey.value},
+    {nodeTypeFilter: 'ALL', sortKey: 'deletedAt-desc'}
+  )
   keyword.value = ''
   nodeTypeFilter.value = 'ALL'
   sortKey.value = 'deletedAt-desc'
-  void loadRecycleBin()
+  if (!willTriggerWatch) {
+    void loadRecycleBin()
+  }
 }
 
 function handleSelectionChange(rows: RecycleItemResponse[]) {
@@ -195,15 +206,13 @@ function handleSelectionChange(rows: RecycleItemResponse[]) {
 }
 
 async function handleRestoreDefault(itemsToRestore: RecycleItemResponse[]) {
-  if (itemsToRestore.length === 0) return
+  if (itemsToRestore.length === 0 || mutationBusy.value) return
   if (itemsToRestore.length > MAX_RECYCLE_BATCH_SIZE) {
     ElMessage.warning(`单次最多还原 ${MAX_RECYCLE_BATCH_SIZE} 项`)
     return
   }
   const isSingle = itemsToRestore.length === 1
   const singleId = isSingle ? itemsToRestore[0].id : null
-  if (singleId !== null && restoringIdMap[singleId]) return
-  if (!isSingle && batchRestoring.value) return
 
   if (singleId !== null) {
     restoringIdMap[singleId] = true
@@ -234,7 +243,7 @@ async function handleRestoreDefault(itemsToRestore: RecycleItemResponse[]) {
 }
 
 function openRestoreTargetDialog(itemsToRestore: RecycleItemResponse[]) {
-  if (itemsToRestore.length === 0) return
+  if (itemsToRestore.length === 0 || mutationBusy.value) return
   if (itemsToRestore.length > MAX_RECYCLE_BATCH_SIZE) {
     ElMessage.warning(`单次最多还原 ${MAX_RECYCLE_BATCH_SIZE} 项`)
     return
@@ -256,7 +265,7 @@ async function handleRestoredToTarget(result: RecycleRestoreResponse) {
 }
 
 function openPurgeDialog(itemsToPurge: RecycleItemResponse[]) {
-  if (itemsToPurge.length === 0) return
+  if (itemsToPurge.length === 0 || mutationBusy.value) return
   if (itemsToPurge.length > MAX_RECYCLE_BATCH_SIZE) {
     ElMessage.warning(`单次最多彻底销毁 ${MAX_RECYCLE_BATCH_SIZE} 项`)
     return
@@ -269,7 +278,7 @@ function openPurgeDialog(itemsToPurge: RecycleItemResponse[]) {
 }
 
 function openEmptyDialog() {
-  if (listData.value.totalCount === 0) return
+  if (listData.value.totalCount === 0 || mutationBusy.value) return
   purgeMode.value = 'empty'
   purgingItems.value = []
   purgeConfirmed.value = false
@@ -283,7 +292,7 @@ function handlePurgeVisibleChange(nextVisible: boolean) {
 }
 
 async function handleSubmitPurge() {
-  if (purgeSubmitting.value || !purgeConfirmed.value) return
+  if (mutationBusy.value || !purgeConfirmed.value) return
   purgeSubmitting.value = true
   purgeError.value = ''
   try {
@@ -304,6 +313,10 @@ async function handleSubmitPurge() {
     await loadRecycleBin()
   } catch (err) {
     purgeError.value = err instanceof Error ? err.message : '彻底销毁失败，请检查存储源状态后重试'
+    if (purgeMode.value === 'empty' || /超时|timeout|network|连接/i.test(purgeError.value)) {
+      emit('mutated')
+      void loadRecycleBin()
+    }
   } finally {
     purgeSubmitting.value = false
   }
@@ -408,7 +421,7 @@ defineExpose({
           type="danger"
           plain
           :icon="Delete"
-          :disabled="listData.totalCount === 0 || purgeSubmitting"
+          :disabled="listData.totalCount === 0 || mutationBusy"
           @click="openEmptyDialog"
         >
           清空回收站
@@ -430,6 +443,7 @@ defineExpose({
           type="primary"
           :icon="RefreshLeft"
           :loading="batchRestoring"
+          :disabled="mutationBusy && !batchRestoring"
           @click="handleRestoreDefault(selectedItems)"
         >
           批量还原
@@ -440,7 +454,7 @@ defineExpose({
           type="primary"
           plain
           :icon="FolderOpened"
-          :disabled="batchRestoring || purgeSubmitting"
+          :disabled="mutationBusy"
           @click="openRestoreTargetDialog(selectedItems)"
         >
           还原到指定目录
@@ -451,7 +465,7 @@ defineExpose({
           type="danger"
           plain
           :icon="Delete"
-          :disabled="purgeSubmitting"
+          :disabled="mutationBusy"
           @click="openPurgeDialog(selectedItems)"
         >
           彻底销毁
@@ -555,12 +569,12 @@ defineExpose({
               </div>
               <div v-if="row.storageHealthStatus" class="cell-sub">
                 <el-tag
-                  :type="HEALTH_STATUS_META[row.storageHealthStatus as keyof typeof HEALTH_STATUS_META].tagType"
+                  :type="getHealthStatusMeta(row.storageHealthStatus).tagType"
                   size="small"
                   effect="light"
                 >
-                  {{ HEALTH_STATUS_META[row.storageHealthStatus as keyof typeof HEALTH_STATUS_META].symbol }}
-                  {{ HEALTH_STATUS_META[row.storageHealthStatus as keyof typeof HEALTH_STATUS_META].label }}
+                  {{ getHealthStatusMeta(row.storageHealthStatus).symbol }}
+                  {{ getHealthStatusMeta(row.storageHealthStatus).label }}
                 </el-tag>
               </div>
             </template>
@@ -588,6 +602,7 @@ defineExpose({
                 native-type="button"
                 :icon="RefreshLeft"
                 :loading="Boolean(restoringIdMap[row.id])"
+                :disabled="mutationBusy && !Boolean(restoringIdMap[row.id])"
                 :aria-label="`还原 ${row.name}`"
                 @click="handleRestoreDefault([row])"
               >
@@ -598,7 +613,7 @@ defineExpose({
                 type="primary"
                 native-type="button"
                 :icon="FolderOpened"
-                :disabled="Boolean(restoringIdMap[row.id]) || batchRestoring || purgeSubmitting"
+                :disabled="mutationBusy"
                 :aria-label="`指定目录还原 ${row.name}`"
                 @click="openRestoreTargetDialog([row])"
               >
@@ -609,7 +624,7 @@ defineExpose({
                 type="danger"
                 native-type="button"
                 :icon="Delete"
-                :disabled="purgeSubmitting"
+                :disabled="mutationBusy"
                 :aria-label="`彻底销毁 ${row.name}`"
                 @click="openPurgeDialog([row])"
               >

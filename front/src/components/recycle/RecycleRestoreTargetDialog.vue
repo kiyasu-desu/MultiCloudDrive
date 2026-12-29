@@ -66,6 +66,7 @@ watch(
   (visible) => {
     if (!visible) {
       loadSeq += 1
+      loadingTree.value = false
       return
     }
     filterText.value = ''

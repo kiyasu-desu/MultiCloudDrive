@@ -48,12 +48,13 @@ import {
   formatRollbackMessage,
   formatShortBatchId,
   formatSoftDeleteMessage,
+  hasWatchedFilterChanged,
   type RecycleSnapshotTab
 } from '@/utils/recycleSnapshot'
 import {
-  HEALTH_STATUS_META,
   formatBytes,
   formatDateTime,
+  getHealthStatusMeta,
   getStorageTypeShortLabel
 } from '@/utils/storageSource'
 import {
@@ -275,10 +276,16 @@ function handleSearchImmediate() {
 
 function handleResetFilters() {
   clearSearchTimer()
+  const willTriggerWatch = hasWatchedFilterChanged(
+    {nodeTypeFilter: nodeTypeFilter.value, sortKey: sortKey.value},
+    {nodeTypeFilter: 'ALL', sortKey: 'name-asc'}
+  )
   keyword.value = ''
   nodeTypeFilter.value = 'ALL'
   sortKey.value = 'name-asc'
-  void loadChildren()
+  if (!willTriggerWatch) {
+    void loadChildren()
+  }
 }
 
 function handleSelectionChange(rows: VfsNodeResponse[]) {
@@ -441,7 +448,12 @@ async function handleUndoSoftDelete() {
   try {
     const result = await rollbackSnapshotBatch(recentSoftDelete.value.batchId)
     recentSoftDelete.value = null
-    ElMessage.success(formatRollbackMessage(result))
+    const message = formatRollbackMessage(result)
+    if (result.fallbackToRootCount > 0) {
+      ElMessage.warning(message)
+    } else {
+      ElMessage.success(message)
+    }
     await loadChildren()
   } catch (err) {
     undoError.value = err instanceof Error ? err.message : '撤销软删除失败，请前往回收站或快照页处理'
@@ -698,6 +710,7 @@ onBeforeUnmount(() => {
             size="small"
             link
             type="primary"
+            :disabled="undoSubmitting"
             @click="goToRecycleView('recycle')"
           >
             前往回收站
@@ -707,6 +720,7 @@ onBeforeUnmount(() => {
             size="small"
             link
             type="primary"
+            :disabled="undoSubmitting"
             @click="goToRecycleView('snapshots')"
           >
             查看快照
@@ -842,12 +856,12 @@ onBeforeUnmount(() => {
                 </div>
                 <div v-if="row.storageHealthStatus" class="cell-sub">
                   <el-tag
-                    :type="HEALTH_STATUS_META[row.storageHealthStatus as keyof typeof HEALTH_STATUS_META].tagType"
+                    :type="getHealthStatusMeta(row.storageHealthStatus).tagType"
                     size="small"
                     effect="light"
                   >
-                    {{ HEALTH_STATUS_META[row.storageHealthStatus as keyof typeof HEALTH_STATUS_META].symbol }}
-                    {{ HEALTH_STATUS_META[row.storageHealthStatus as keyof typeof HEALTH_STATUS_META].label }}
+                    {{ getHealthStatusMeta(row.storageHealthStatus).symbol }}
+                    {{ getHealthStatusMeta(row.storageHealthStatus).label }}
                   </el-tag>
                 </div>
               </template>

@@ -8,8 +8,11 @@ import {
   type SnapshotItemDetail
 } from '@/api/snapshots'
 import {
+  canTriggerSnapshotRollback,
   describeSnapshotItemTransition,
+  formatOriginalParentLabel,
   formatSnapshotBatchHeadline,
+  formatSnapshotParentLabel,
   getNodeStatusMeta,
   getOperationTypeMeta,
   getSnapshotStatusMeta
@@ -52,13 +55,17 @@ const nonRollbackReason = computed(() => {
   return '该批次关联节点状态已变化，暂不支持回滚'
 })
 
-const driftedCount = computed(() => {
+const pathOnlyDriftedCount = computed(() => {
   if (!detail.value) {
     return 0
   }
-  return detail.value.items.filter((item) => describeSnapshotItemTransition(item).driftedFromAfter)
+  return detail.value.items.filter((item) => describeSnapshotItemTransition(item).pathOnlyDrifted)
     .length
 })
+
+const canRollback = computed(() =>
+  canTriggerSnapshotRollback(detail.value, loading.value, loadError.value, props.rollbackBusy)
+)
 
 const decoratedItems = computed(() => {
   if (!detail.value) {
@@ -69,13 +76,6 @@ const decoratedItems = computed(() => {
     transition: describeSnapshotItemTransition(item)
   }))
 })
-
-function formatParentLabel(parentId: number | null): string {
-  if (parentId === null) {
-    return '--'
-  }
-  return parentId === 0 ? '根目录 /' : `#${parentId}`
-}
 
 function formatItemTitle(item: SnapshotItemDetail): string {
   if (item.beforeState.name !== item.afterState.name) {
@@ -98,7 +98,10 @@ function toBatchSummary(data: SnapshotBatchDetailResponse): SnapshotBatchSummary
   }
 }
 
-async function loadDetail(targetBatchId?: string | null): Promise<void> {
+async function loadDetail(
+  targetBatchId?: string | null,
+  options: { clearOnError?: boolean } = {}
+): Promise<void> {
   const id = (targetBatchId ?? props.batchId)?.trim() ?? ''
   if (!id) {
     return
@@ -106,6 +109,7 @@ async function loadDetail(targetBatchId?: string | null): Promise<void> {
   if (detail.value && detail.value.batchId !== id) {
     detail.value = null
   }
+  const clearOnError = options.clearOnError ?? false
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
@@ -118,6 +122,9 @@ async function loadDetail(targetBatchId?: string | null): Promise<void> {
   } catch (err) {
     if (seq !== loadSeq) {
       return
+    }
+    if (clearOnError) {
+      detail.value = null
     }
     loadError.value = err instanceof Error ? err.message : '加载操作快照详情失败，请重试'
   } finally {
@@ -142,7 +149,7 @@ function handleClose() {
 }
 
 function handleRequestRollback() {
-  if (!detail.value || !detail.value.rollbackable || props.rollbackBusy || loading.value) {
+  if (!detail.value || !canRollback.value) {
     return
   }
   emit('request-rollback', toBatchSummary(detail.value))
@@ -156,13 +163,13 @@ watch(
       loading.value = false
       return
     }
-    void loadDetail(nextBatchId)
+    void loadDetail(nextBatchId, {clearOnError: true})
   },
   {immediate: true}
 )
 
 defineExpose({
-  refresh: () => loadDetail()
+  refresh: () => loadDetail(undefined, {clearOnError: false})
 })
 </script>
 
@@ -257,13 +264,13 @@ defineExpose({
         />
 
         <el-alert
-          v-else-if="detail.status === 'COMMITTED' && driftedCount > 0"
+          v-else-if="detail.status === 'COMMITTED' && pathOnlyDriftedCount > 0"
           type="info"
           show-icon
           :closable="false"
           class="section-gap"
-          :title="`检测到 ${driftedCount} 个节点状态与操作后快照存在差异`"
-          description="请结合下方三态对照确认当前节点状态后再决定是否执行回滚。"
+          :title="`检测到 ${pathOnlyDriftedCount} 个节点所在上级路径已变化（不影响回滚）`"
+          description="上级目录发生更名或移动导致当前逻辑路径变化，节点本身仍与操作后快照一致，可安全执行回滚。"
         />
 
         <section aria-label="逐节点三态对照">
@@ -338,9 +345,21 @@ defineExpose({
                   <div class="state-field">
                     <span class="field-key">父目录</span>
                     <span class="field-val mono-text">
-                      {{ formatParentLabel(item.beforeState.parentId) }}
+                      {{ formatSnapshotParentLabel(item.beforeState.parentId, item.beforeState.status) }}
                     </span>
                   </div>
+                  <template v-if="item.beforeState.status === 'RECYCLED'">
+                    <div class="state-field">
+                      <span class="field-key">原父目录</span>
+                      <span class="field-val mono-text">
+                        {{ formatOriginalParentLabel(item.beforeState.originalParentId) }}
+                      </span>
+                    </div>
+                    <div class="state-field">
+                      <span class="field-key">移入时间</span>
+                      <span class="field-val">{{ formatDateTime(item.beforeState.deletedAt) }}</span>
+                    </div>
+                  </template>
                 </div>
 
                 <div class="state-col">
@@ -372,9 +391,21 @@ defineExpose({
                   <div class="state-field">
                     <span class="field-key">父目录</span>
                     <span class="field-val mono-text">
-                      {{ formatParentLabel(item.afterState.parentId) }}
+                      {{ formatSnapshotParentLabel(item.afterState.parentId, item.afterState.status) }}
                     </span>
                   </div>
+                  <template v-if="item.afterState.status === 'RECYCLED'">
+                    <div class="state-field">
+                      <span class="field-key">原父目录</span>
+                      <span class="field-val mono-text">
+                        {{ formatOriginalParentLabel(item.afterState.originalParentId) }}
+                      </span>
+                    </div>
+                    <div class="state-field">
+                      <span class="field-key">移入时间</span>
+                      <span class="field-val">{{ formatDateTime(item.afterState.deletedAt) }}</span>
+                    </div>
+                  </template>
                 </div>
 
                 <div
@@ -416,9 +447,21 @@ defineExpose({
                     <div class="state-field">
                       <span class="field-key">父目录</span>
                       <span class="field-val mono-text">
-                        {{ formatParentLabel(item.currentState.parentId) }}
+                        {{ formatSnapshotParentLabel(item.currentState.parentId, item.currentState.status) }}
                       </span>
                     </div>
+                    <template v-if="item.currentState.status === 'RECYCLED'">
+                      <div class="state-field">
+                        <span class="field-key">原父目录</span>
+                        <span class="field-val mono-text">
+                          {{ formatOriginalParentLabel(item.currentState.originalParentId) }}
+                        </span>
+                      </div>
+                      <div class="state-field">
+                        <span class="field-key">移入时间</span>
+                        <span class="field-val">{{ formatDateTime(item.currentState.deletedAt) }}</span>
+                      </div>
+                    </template>
                     <p v-if="transition.driftedFromAfter" class="drift-note">
                       与操作后快照不一致
                     </p>
@@ -457,7 +500,7 @@ defineExpose({
             native-type="button"
             :icon="RefreshLeft"
             :loading="rollbackBusy"
-            :disabled="loading"
+            :disabled="!canRollback"
             @click="handleRequestRollback"
           >
             一键回滚此批次

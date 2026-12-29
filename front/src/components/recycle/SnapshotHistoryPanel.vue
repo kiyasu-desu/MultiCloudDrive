@@ -18,7 +18,8 @@ import {
   formatShortBatchId,
   formatSnapshotBatchHeadline,
   getOperationTypeMeta,
-  getSnapshotStatusMeta
+  getSnapshotStatusMeta,
+  hasWatchedFilterChanged
 } from '@/utils/recycleSnapshot'
 import {formatDateTime} from '@/utils/storageSource'
 import SnapshotDetailDrawer from './SnapshotDetailDrawer.vue'
@@ -150,11 +151,17 @@ function handleSearchImmediate() {
 
 function handleResetFilters() {
   clearSearchTimer()
+  const willTriggerWatch = hasWatchedFilterChanged(
+    {opTypeFilter: opTypeFilter.value, statusFilter: statusFilter.value},
+    {opTypeFilter: 'ALL', statusFilter: 'ALL'}
+  )
   keyword.value = ''
   opTypeFilter.value = 'ALL'
   statusFilter.value = 'ALL'
   page.value = 1
-  void loadSnapshots()
+  if (!willTriggerWatch) {
+    void loadSnapshots()
+  }
 }
 
 function handlePageChange(nextPage: number) {
