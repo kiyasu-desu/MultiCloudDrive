@@ -3,17 +3,22 @@ import type {SnapshotItemDetail} from '@/api/snapshots'
 import {
   OPERATION_TYPE_OPTIONS,
   SNAPSHOT_STATUS_OPTIONS,
+  canTriggerSnapshotRollback,
   describeSnapshotItemTransition,
+  formatOriginalParentLabel,
   formatPurgeMessage,
   formatRecycleDirectoryStats,
   formatRestoreMessage,
   formatRollbackMessage,
   formatShortBatchId,
   formatSnapshotBatchHeadline,
+  formatSnapshotParentLabel,
   formatSoftDeleteMessage,
   getNodeStatusMeta,
   getOperationTypeMeta,
   getSnapshotStatusMeta,
+  hasWatchedFilterChanged,
+  isRecycleMutationBusy,
   parseRecycleSnapshotTab
 } from '../recycleSnapshot'
 
@@ -103,14 +108,23 @@ describe('recycleSnapshot formatters', () => {
     expect(describeSnapshotItemTransition(item)).toEqual({
       pathChanged: true,
       statusChanged: false,
-      driftedFromAfter: false
+      driftedFromAfter: false,
+      pathOnlyDrifted: true
     })
+
+    const unchanged: SnapshotItemDetail = {
+      ...item,
+      currentState: {...item.currentState, logicalPath: '/p/new.txt'}
+    }
+    expect(describeSnapshotItemTransition(unchanged).pathOnlyDrifted).toBe(false)
 
     const renamedAgain: SnapshotItemDetail = {
       ...item,
       currentState: {...item.currentState, name: 'v3.txt'}
     }
-    expect(describeSnapshotItemTransition(renamedAgain).driftedFromAfter).toBe(true)
+    const renamedTransition = describeSnapshotItemTransition(renamedAgain)
+    expect(renamedTransition.driftedFromAfter).toBe(true)
+    expect(renamedTransition.pathOnlyDrifted).toBe(false)
 
     const missingNode: SnapshotItemDetail = {
       ...item,
@@ -120,5 +134,36 @@ describe('recycleSnapshot formatters', () => {
       }
     }
     expect(describeSnapshotItemTransition(missingNode).driftedFromAfter).toBe(true)
+  })
+
+  it('formats parent labels and evaluates recycle/snapshot guard helpers accurately', () => {
+    expect(formatSnapshotParentLabel(null, 'ACTIVE')).toBe('--')
+    expect(formatSnapshotParentLabel(undefined, 'RECYCLED')).toBe('--')
+    expect(formatSnapshotParentLabel(0, 'RECYCLED')).toBe('回收站根视图')
+    expect(formatSnapshotParentLabel(0, 'ACTIVE')).toBe('根目录 /')
+    expect(formatSnapshotParentLabel(12, 'RECYCLED')).toBe('#12')
+
+    expect(formatOriginalParentLabel(null)).toBe('--')
+    expect(formatOriginalParentLabel(undefined)).toBe('--')
+    expect(formatOriginalParentLabel(0)).toBe('根目录 /')
+    expect(formatOriginalParentLabel(42)).toBe('#42')
+
+    expect(isRecycleMutationBusy(false, {}, false)).toBe(false)
+    expect(isRecycleMutationBusy(false, {1: false, 2: false}, false)).toBe(false)
+    expect(isRecycleMutationBusy(true, {}, false)).toBe(true)
+    expect(isRecycleMutationBusy(false, {1: true}, false)).toBe(true)
+    expect(isRecycleMutationBusy(false, {}, true)).toBe(true)
+
+    expect(canTriggerSnapshotRollback({rollbackable: true}, false, '', false)).toBe(true)
+    expect(canTriggerSnapshotRollback(null, false, '', false)).toBe(false)
+    expect(canTriggerSnapshotRollback({rollbackable: false}, false, '', false)).toBe(false)
+    expect(canTriggerSnapshotRollback({rollbackable: true}, true, '', false)).toBe(false)
+    expect(canTriggerSnapshotRollback({rollbackable: true}, false, '加载失败', false)).toBe(false)
+    expect(canTriggerSnapshotRollback({rollbackable: true}, false, '   ', false)).toBe(true)
+    expect(canTriggerSnapshotRollback({rollbackable: true}, false, '', true)).toBe(false)
+
+    expect(hasWatchedFilterChanged({nodeTypeFilter: 'ALL', sortKey: 'name-asc'}, {nodeTypeFilter: 'ALL', sortKey: 'name-asc'})).toBe(false)
+    expect(hasWatchedFilterChanged({nodeTypeFilter: 'FILE', sortKey: 'name-asc'}, {nodeTypeFilter: 'ALL', sortKey: 'name-asc'})).toBe(true)
+    expect(hasWatchedFilterChanged({nodeTypeFilter: 'ALL', sortKey: 'size-desc'}, {nodeTypeFilter: 'ALL', sortKey: 'name-asc'})).toBe(true)
   })
 })

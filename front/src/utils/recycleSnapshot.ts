@@ -6,6 +6,7 @@ import type {
 } from '@/api/recycle'
 import type {
   OperationType,
+  SnapshotBatchDetailResponse,
   SnapshotBatchSummary,
   SnapshotItemDetail,
   SnapshotRollbackResponse,
@@ -55,6 +56,7 @@ export interface SnapshotItemTransition {
   pathChanged: boolean
   statusChanged: boolean
   driftedFromAfter: boolean
+  pathOnlyDrifted: boolean
 }
 
 /**
@@ -248,5 +250,66 @@ export function describeSnapshotItemTransition(item: SnapshotItemDetail): Snapsh
     currentState.status !== afterState.status ||
     currentState.parentId !== afterState.parentId ||
     currentState.name !== afterState.name
-  return {pathChanged, statusChanged, driftedFromAfter}
+  const pathOnlyDrifted =
+    !driftedFromAfter && currentState.exists && currentState.logicalPath !== afterState.logicalPath
+  return {pathChanged, statusChanged, driftedFromAfter, pathOnlyDrifted}
+}
+
+/**
+ * 格式化快照节点父目录标签，区分回收站顶层虚拟根视图与 VFS 根目录
+ */
+export function formatSnapshotParentLabel(
+  parentId: number | null | undefined,
+  status?: VirtualNodeStatus | null
+): string {
+  if (parentId == null) {
+    return '--'
+  }
+  if (status === 'RECYCLED' && parentId === 0) {
+    return '回收站根视图'
+  }
+  return parentId === 0 ? '根目录 /' : `#${parentId}`
+}
+
+/**
+ * 格式化软删除前的原父目录标签
+ */
+export function formatOriginalParentLabel(originalParentId: number | null | undefined): string {
+  if (originalParentId == null) {
+    return '--'
+  }
+  return originalParentId === 0 ? '根目录 /' : `#${originalParentId}`
+}
+
+/**
+ * 判断虚拟回收站当前是否存在任意在途变更（单行还原、批量还原或物理销毁）
+ */
+export function isRecycleMutationBusy(
+  batchRestoring: boolean,
+  restoringIdMap: Record<number, boolean>,
+  purgeSubmitting: boolean
+): boolean {
+  return batchRestoring || purgeSubmitting || Object.values(restoringIdMap).some(Boolean)
+}
+
+/**
+ * 判断快照详情抽屉当前是否允许发起回滚
+ */
+export function canTriggerSnapshotRollback(
+  detail: Pick<SnapshotBatchDetailResponse, 'rollbackable'> | null,
+  loading: boolean,
+  loadError: string,
+  rollbackBusy: boolean
+): boolean {
+  return Boolean(detail?.rollbackable) && !loading && !loadError.trim() && !rollbackBusy
+}
+
+/**
+ * 判断被 watch 监听的筛选项中是否存在非默认值（用于避免重置筛选时重复发起请求）
+ */
+export function hasWatchedFilterChanged<T extends Record<string, unknown>>(
+  current: T,
+  defaults: T
+): boolean {
+  return (Object.keys(defaults) as Array<keyof T>).some((key) => current[key] !== defaults[key])
 }
