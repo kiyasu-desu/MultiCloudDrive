@@ -268,6 +268,78 @@ class OperationSnapshotRollbackServiceImplTest {
         verify(operationSnapshotMapper, never()).selectRestoreSnapshotIdsWithNewerChildren(List.of(51L));
     }
 
+    /**
+     * 验证 SOFT_DELETE 回滚锁后发现漏锁 {@code RECYCLED} 后代时抛出 {@code 409}，且不执行还原与批次标记
+     */
+    @Test
+    void shouldRejectSoftDeleteRollbackWhenLockedRecycledDescendantsIncomplete() {
+        OperationSnapshot del = snap(60L, "b-del-inc", OperationType.SOFT_DELETE, 2L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.DIR, 0L, "docs"),
+            new NodeStateSnapshot(VirtualNodeType.DIR, 0L, "docs", "/docs", VirtualNodeStatus.RECYCLED, 0L, Instant.now()));
+        VirtualNode dir = node(2L, 0L, VirtualNodeType.DIR, "docs", "/docs", VirtualNodeStatus.RECYCLED);
+
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-del-inc")).thenReturn(List.of(del));
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(anyCollection(), isNull())).thenReturn(List.of(dir));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(2L, 60L)));
+        when(virtualNodeMapper.selectRecycledDescendantIds(List.of(2L))).thenReturn(List.of(3L));
+
+        assertThatThrownBy(() -> service.rollbackBatch("b-del-inc"))
+            .isInstanceOf(BusinessException.class)
+            .extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+        verify(virtualNodeMapper, never()).markRestored(any(), any(), any(), any());
+        verify(operationSnapshotMapper, never()).markBatchRolledBack(any(), any());
+    }
+
+    /**
+     * 验证 MOVE 与 SOFT_DELETE 回滚遇到未锁定但库中仍为 {@code ACTIVE} 的祖先目录时抛出 {@code 409}；
+     * 库中确认已非活跃目录时仍正常回退根目录
+     */
+    @Test
+    void shouldRejectUnlockedActiveAncestorWithConflictInMoveAndSoftDeleteRollback() {
+        OperationSnapshot mv = snap(70L, "b-mv-race", OperationType.MOVE, 5L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.FILE, 10L, "f.txt"),
+            state(VirtualNodeType.FILE, 2L, "f.txt"));
+        VirtualNode curParent = node(2L, 0L, VirtualNodeType.DIR, "cur", "/cur", VirtualNodeStatus.ACTIVE);
+        VirtualNode moving = node(5L, 2L, VirtualNodeType.FILE, "f.txt", "/cur/f.txt", VirtualNodeStatus.ACTIVE);
+        VirtualNode origParent = node(10L, 20L, VirtualNodeType.DIR, "orig", "/archive/orig", VirtualNodeStatus.ACTIVE);
+        VirtualNode liveGrand = node(20L, 0L, VirtualNodeType.DIR, "archive", "/archive", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-mv-race")).thenReturn(List.of(mv));
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection()))
+            .thenReturn(List.of(curParent, moving, origParent));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(5L, 70L)));
+        when(virtualNodeMapper.selectById(20L)).thenReturn(liveGrand);
+
+        assertThatThrownBy(() -> service.rollbackBatch("b-mv-race"))
+            .isInstanceOf(BusinessException.class)
+            .extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+        verify(virtualNodeMapper, never()).updateLocationAndPath(any(), any(), any(), any(), any());
+
+        OperationSnapshot del = snap(71L, "b-del-race", OperationType.SOFT_DELETE, 6L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.FILE, 30L, "g.txt"),
+            new NodeStateSnapshot(VirtualNodeType.FILE, 0L, "g.txt", "/old/g.txt", VirtualNodeStatus.RECYCLED, 30L, Instant.now()));
+        VirtualNode delNode = node(6L, 0L, VirtualNodeType.FILE, "g.txt", "/old/g.txt", VirtualNodeStatus.RECYCLED);
+        VirtualNode liveParent = node(30L, 0L, VirtualNodeType.DIR, "old", "/old", VirtualNodeStatus.ACTIVE);
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-del-race")).thenReturn(List.of(del));
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(anyCollection(), isNull())).thenReturn(List.of(delNode));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(6L, 71L)));
+        when(virtualNodeMapper.selectById(30L)).thenReturn(liveParent);
+
+        assertThatThrownBy(() -> service.rollbackBatch("b-del-race"))
+            .isInstanceOf(BusinessException.class)
+            .extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+        verify(virtualNodeMapper, never()).markRestored(any(), any(), any(), any());
+
+        VirtualNode recycledParent = node(30L, 0L, VirtualNodeType.DIR, "old", "/old", VirtualNodeStatus.RECYCLED);
+        when(virtualNodeMapper.selectById(30L)).thenReturn(recycledParent);
+        when(virtualNodeMapper.selectActiveByParentIdAndName(0L, "g.txt")).thenReturn(null);
+        when(virtualNodeMapper.markRestored(eq(6L), eq(0L), eq("/g.txt"), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-del-race"), any(Instant.class))).thenReturn(1);
+
+        SnapshotRollbackResponse fallback = service.rollbackBatch("b-del-race");
+        assertThat(fallback.fallbackToRootCount()).isEqualTo(1);
+    }
+
     private OperationSnapshot snap(
         Long id, String batchId, OperationType op, Long nodeId, SnapshotStatus status,
         NodeStateSnapshot before, NodeStateSnapshot after

@@ -41,7 +41,8 @@ import java.util.Set;
  * 操作快照批次一键事务回滚服务实现
  * <br>
  * 严格遵循全局锁序 {@code operation_snapshot -> virtual_node}（同表按 {@code id ASC}）；
- * 本阶段打通 {@code RENAME} 与 {@code MOVE} 目录级联回滚，并沉淀通用一致性校验框架供回收站类回滚复用。
+ * 支持全部 5 类操作（{@code RENAME}、{@code MOVE}、{@code SOFT_DELETE}、{@code DEDUP_CLEAN}、{@code RESTORE}）
+ * 的一致性校验与原子级联回滚。
  */
 @Slf4j
 @Service
@@ -57,6 +58,11 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
      * 单行更新预期受影响行数
      */
     private static final int SINGLE_AFFECTED_ROW = 1;
+
+    /**
+     * 回滚批次内重名检测联合键分隔符
+     */
+    private static final String BATCH_KEY_SEPARATOR = "\0";
 
     /**
      * 批次不存在提示
@@ -237,6 +243,10 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
         List<VirtualNode> locked = virtualNodeMapper.selectRecycledSubtreesForUpdate(targetIds, null);
         Map<Long, VirtualNode> lockedById = indexById(locked);
         validateCommonConsistency(snapshots, lockedById);
+        List<Long> dirIds = collectTargetDirIds(snapshots);
+        if (!dirIds.isEmpty()) {
+            verifyLockedRecycledDescendantsComplete(dirIds, lockedById);
+        }
 
         List<RollbackPlan> plans = new ArrayList<>(snapshots.size());
         Set<String> batchKeys = HashSet.newHashSet(snapshots.size());
@@ -418,7 +428,7 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
      * @param snapshots  已锁定的批次快照记录
      * @param lockedById 已锁定的虚拟节点映射
      */
-    protected void validateCommonConsistency(
+    private void validateCommonConsistency(
         List<OperationSnapshot> snapshots,
         Map<Long, VirtualNode> lockedById
     ) {
@@ -501,7 +511,7 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
         String targetName,
         Set<String> batchKeys
     ) {
-        if (!batchKeys.add(destParentId + "\0" + targetName)) {
+        if (!batchKeys.add(destParentId + BATCH_KEY_SEPARATOR + targetName)) {
             throw new BusinessException(ErrorCode.CONFLICT, "回滚批次内存在同名冲突: " + targetName);
         }
         VirtualNode conflict = virtualNodeMapper.selectActiveByParentIdAndName(destParentId, targetName);
@@ -576,6 +586,19 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
         }
     }
 
+    private void verifyLockedRecycledDescendantsComplete(Collection<Long> dirIds, Map<Long, VirtualNode> lockedById) {
+        List<Long> descendantIds = virtualNodeMapper.selectRecycledDescendantIds(dirIds);
+        if (descendantIds == null || descendantIds.isEmpty()) {
+            return;
+        }
+        for (Long id : descendantIds) {
+            VirtualNode locked = lockedById.get(id);
+            if (locked == null || locked.getStatus() != VirtualNodeStatus.RECYCLED) {
+                throw new BusinessException(ErrorCode.CONFLICT, MSG_CONCURRENT_MODIFIED);
+            }
+        }
+    }
+
     private void validateActiveAncestorChain(VirtualNode startNode, Map<Long, VirtualNode> lockedById) {
         if (resolveReachableActiveDirectory(startNode.getParentId(), lockedById) == null
             && !Objects.equals(startNode.getParentId(), VfsPathSupport.ROOT_PARENT_ID)) {
@@ -612,7 +635,15 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
                 return null;
             }
             VirtualNode node = lockedById.get(cursorId);
-            if (node == null || node.getStatus() != VirtualNodeStatus.ACTIVE
+            if (node == null) {
+                VirtualNode live = virtualNodeMapper.selectById(cursorId);
+                if (live != null && live.getStatus() == VirtualNodeStatus.ACTIVE
+                    && live.getNodeType() == VirtualNodeType.DIR) {
+                    throw new BusinessException(ErrorCode.CONFLICT, MSG_CONCURRENT_MODIFIED);
+                }
+                return null;
+            }
+            if (node.getStatus() != VirtualNodeStatus.ACTIVE
                 || node.getNodeType() != VirtualNodeType.DIR) {
                 return null;
             }
