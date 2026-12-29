@@ -1,6 +1,7 @@
 package com.multiclouddrive.vfs.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.multiclouddrive.recycle.model.RecycledNodeProjection;
 import com.multiclouddrive.vfs.entity.VirtualNode;
 import com.multiclouddrive.vfs.model.VfsNodeProjection;
 import org.apache.ibatis.annotations.Mapper;
@@ -298,4 +299,63 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
         @Param("deletedAt") Instant deletedAt,
         @Param("updatedAt") Instant updatedAt
     );
+
+    /**
+     * 使用单条递归 CTE 查询虚拟回收站全部顶层条目（{@code parent_id = 0 AND status = 'RECYCLED'}），
+     * 并聚合目录随同回收子树统计、原父目录可达活跃状态与脱敏存储源摘要
+     *
+     * @return 默认按删除时间与主键倒序排列的顶层回收投影列表
+     */
+    @Select("WITH RECURSIVE top_nodes AS ("
+        + "SELECT id, parent_id, node_type, name, logical_path, file_object_id, status, "
+        + "original_parent_id, deleted_at, created_at, updated_at "
+        + "FROM virtual_node WHERE parent_id = 0 AND status = 'RECYCLED'"
+        + "), subtree AS ("
+        + "SELECT id AS root_id, id, node_type, file_object_id, 0 AS depth, ARRAY[id] AS visited "
+        + "FROM top_nodes "
+        + "UNION ALL "
+        + "SELECT s.root_id, c.id, c.node_type, c.file_object_id, s.depth + 1, s.visited || c.id "
+        + "FROM virtual_node c INNER JOIN subtree s ON c.parent_id = s.id "
+        + "WHERE s.node_type = 'DIR' AND c.status = 'RECYCLED' "
+        + "AND s.depth < 1024 AND NOT (c.id = ANY(s.visited))"
+        + "), subtree_stats AS ("
+        + "SELECT s.root_id, "
+        + "CAST(COUNT(*) FILTER (WHERE s.depth > 0) AS INTEGER) AS child_count, "
+        + "CAST(COUNT(*) FILTER (WHERE s.node_type = 'FILE') AS INTEGER) AS file_count, "
+        + "CAST(COALESCE(SUM(CASE WHEN s.node_type = 'FILE' THEN COALESCE(fo.file_size, 0) ELSE 0 END), 0) AS BIGINT) "
+        + "AS total_size "
+        + "FROM subtree s LEFT JOIN file_object fo ON s.file_object_id = fo.id GROUP BY s.root_id"
+        + "), orig_targets AS ("
+        + "SELECT DISTINCT original_parent_id AS target_id FROM top_nodes "
+        + "WHERE original_parent_id IS NOT NULL AND original_parent_id > 0"
+        + "), orig_chain AS ("
+        + "SELECT t.target_id, p.id, p.parent_id, 0 AS depth, ARRAY[p.id] AS visited "
+        + "FROM orig_targets t INNER JOIN virtual_node p ON p.id = t.target_id "
+        + "WHERE p.status = 'ACTIVE' AND p.node_type = 'DIR' "
+        + "UNION ALL "
+        + "SELECT oc.target_id, a.id, a.parent_id, oc.depth + 1, oc.visited || a.id "
+        + "FROM orig_chain oc INNER JOIN virtual_node a ON a.id = oc.parent_id "
+        + "WHERE oc.parent_id > 0 AND a.status = 'ACTIVE' AND a.node_type = 'DIR' "
+        + "AND oc.depth < 1024 AND NOT (a.id = ANY(oc.visited))"
+        + "), valid_orig_parents AS ("
+        + "SELECT DISTINCT target_id FROM orig_chain WHERE parent_id = 0"
+        + ") "
+        + "SELECT tn.id, tn.parent_id, tn.node_type, tn.name, tn.logical_path, "
+        + "tn.file_object_id, tn.status, tn.original_parent_id, "
+        + "CASE WHEN tn.original_parent_id = 0 THEN TRUE WHEN vop.target_id IS NOT NULL THEN TRUE ELSE FALSE END "
+        + "AS original_parent_available, "
+        + "tn.deleted_at, tn.created_at, tn.updated_at, "
+        + "fo.file_size, fo.mime_type, fo.storage_source_id, "
+        + "ss.name AS storage_source_name, ss.source_type AS storage_source_type, "
+        + "ss.health_status AS storage_health_status, "
+        + "CAST(COALESCE(st.child_count, 0) AS INTEGER) AS child_count, "
+        + "CAST(COALESCE(st.file_count, 0) AS INTEGER) AS file_count, "
+        + "CAST(COALESCE(st.total_size, 0) AS BIGINT) AS total_size "
+        + "FROM top_nodes tn "
+        + "LEFT JOIN file_object fo ON tn.file_object_id = fo.id "
+        + "LEFT JOIN storage_source ss ON fo.storage_source_id = ss.id "
+        + "LEFT JOIN subtree_stats st ON st.root_id = tn.id "
+        + "LEFT JOIN valid_orig_parents vop ON vop.target_id = tn.original_parent_id "
+        + "ORDER BY tn.deleted_at DESC NULLS LAST, tn.id DESC")
+    List<RecycledNodeProjection> selectTopLevelRecycledWithStats();
 }
