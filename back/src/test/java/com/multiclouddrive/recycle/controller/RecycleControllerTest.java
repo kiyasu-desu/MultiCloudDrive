@@ -3,9 +3,13 @@ package com.multiclouddrive.recycle.controller;
 import com.multiclouddrive.common.api.ErrorCode;
 import com.multiclouddrive.common.exception.BusinessException;
 import com.multiclouddrive.common.exception.GlobalExceptionHandler;
+import com.multiclouddrive.recycle.dto.RecycleItemResponse;
+import com.multiclouddrive.recycle.dto.RecycleListResponse;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteRequest;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteResponse;
+import com.multiclouddrive.recycle.service.RecycleQueryService;
 import com.multiclouddrive.recycle.service.RecycleSoftDeleteService;
+import com.multiclouddrive.vfs.model.VirtualNodeType;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -14,6 +18,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
@@ -23,6 +28,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -45,6 +51,12 @@ class RecycleControllerTest {
      */
     @MockitoBean
     private RecycleSoftDeleteService recycleSoftDeleteService;
+
+    /**
+     * 模拟的回收站列表查询服务
+     */
+    @MockitoBean
+    private RecycleQueryService recycleQueryService;
 
     /**
      * 验证批量软删除接口正常路由、响应字段序列化且不含敏感字段
@@ -120,5 +132,61 @@ class RecycleControllerTest {
                 .content("{\"nodeIds\":[88]}"))
             .andExpect(status().isConflict())
             .andExpect(jsonPath("$.code").value(409));
+    }
+
+    /**
+     * 验证回收站列表接口无参及全参查询绑定、响应字段序列化与脱敏
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRouteRecycleListEndpointWithDefaultAndFullParams() throws Exception {
+        Instant now = Instant.parse("2026-12-29T07:00:00Z");
+        RecycleItemResponse item = new RecycleItemResponse(
+            12L, VirtualNodeType.DIR, "docs", "/work/docs", 3L, Boolean.TRUE,
+            now, null, null, null, null, null, null, 2, 1, 512L, now, now
+        );
+        RecycleListResponse resp = new RecycleListResponse(1, 1, 0, 512L, 1, List.of(item));
+        when(recycleQueryService.listRecycled(null, null, null, null)).thenReturn(resp);
+        when(recycleQueryService.listRecycled("doc", VirtualNodeType.DIR, "size", "asc")).thenReturn(resp);
+
+        mockMvc.perform(get("/api/v1/recycle"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.totalCount").value(1))
+            .andExpect(jsonPath("$.data.totalBytes").value(512))
+            .andExpect(jsonPath("$.data.items[0].name").value("docs"))
+            .andExpect(jsonPath("$.data.items[0].originalParentAvailable").value(true))
+            .andExpect(jsonPath("$.data.items[0].encryptedConfig").doesNotExist())
+            .andExpect(jsonPath("$.data.items[0].objectKey").doesNotExist());
+
+        mockMvc.perform(get("/api/v1/recycle")
+                .param("keyword", "doc")
+                .param("nodeType", "DIR")
+                .param("sortBy", "size")
+                .param("sortOrder", "asc"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.filteredCount").value(1));
+
+        verify(recycleQueryService).listRecycled(null, null, null, null);
+        verify(recycleQueryService).listRecycled("doc", VirtualNodeType.DIR, "size", "asc");
+    }
+
+    /**
+     * 验证非法类型与非法排序参数返回 400
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRejectInvalidRecycleListQueryParams() throws Exception {
+        mockMvc.perform(get("/api/v1/recycle").param("nodeType", "INVALID"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
+
+        when(recycleQueryService.listRecycled(null, null, "bad", null))
+            .thenThrow(new BusinessException(ErrorCode.BAD_REQUEST, "不支持的排序字段"));
+        mockMvc.perform(get("/api/v1/recycle").param("sortBy", "bad"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
     }
 }

@@ -30,6 +30,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -176,6 +177,85 @@ class RecycleQueryIntegrationTest {
         RecycledNodeProjection rootDir = byId.get(rootDirId);
         assertThat(rootDir.getOriginalParentId()).isZero();
         assertThat(rootDir.getOriginalParentAvailable()).isTrue();
+    }
+
+    /**
+     * 验证空回收站下 REST 查询接口返回全零汇总与空列表
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldReturnEmptyRecycleListWhenNoRecycledNodesExist() throws Exception {
+        mockMvc.perform(get("/api/v1/recycle"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.totalCount").value(0))
+            .andExpect(jsonPath("$.data.dirCount").value(0))
+            .andExpect(jsonPath("$.data.fileCount").value(0))
+            .andExpect(jsonPath("$.data.totalBytes").value(0))
+            .andExpect(jsonPath("$.data.filteredCount").value(0))
+            .andExpect(jsonPath("$.data.items").isArray())
+            .andExpect(jsonPath("$.data.items").isEmpty());
+    }
+
+    /**
+     * 验证端到端 HTTP 浏览、筛选、排序、参数校验与响应脱敏
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc 或文件 IO 异常
+     */
+    @Test
+    void shouldListFilterAndSortRecycledItemsViaHttpWithoutSensitiveFields(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("alpha.txt"), "12345", StandardCharsets.UTF_8);
+        Files.writeString(tempDir.resolve("old.txt"), "1234567890", StandardCharsets.UTF_8);
+        Path subPath = Files.createDirectories(tempDir.resolve("sub"));
+        Files.writeString(subPath.resolve("big.bin"), "x".repeat(100), StandardCharsets.UTF_8);
+
+        long sourceId = createLocalSource(TEST_PREFIX + "http-src", tempDir);
+        long rootId = createDirectory(0L, TEST_PREFIX + "http-root");
+        long docsId = createDirectory(rootId, "docs");
+        mockMvc.perform(post(SOURCE_SCAN_API, sourceId)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("targetParentId", docsId))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.importedFiles").value(3));
+
+        softDelete(findActiveNodeId(docsId, "old.txt"));
+        softDelete(docsId);
+
+        String fullResp = mockMvc.perform(get("/api/v1/recycle"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.totalCount").value(2))
+            .andExpect(jsonPath("$.data.dirCount").value(1))
+            .andExpect(jsonPath("$.data.fileCount").value(1))
+            .andExpect(jsonPath("$.data.totalBytes").value(115))
+            .andExpect(jsonPath("$.data.filteredCount").value(2))
+            .andExpect(jsonPath("$.data.items[0].name").value("docs"))
+            .andExpect(jsonPath("$.data.items[1].name").value("old.txt"))
+            .andReturn().getResponse().getContentAsString();
+        assertThat(fullResp).doesNotContain("encryptedConfig", "objectKey");
+
+        mockMvc.perform(get("/api/v1/recycle").param("keyword", "OLD").param("nodeType", "FILE"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.totalCount").value(2))
+            .andExpect(jsonPath("$.data.totalBytes").value(115))
+            .andExpect(jsonPath("$.data.filteredCount").value(1))
+            .andExpect(jsonPath("$.data.items[0].name").value("old.txt"))
+            .andExpect(jsonPath("$.data.items[0].originalParentAvailable").value(false));
+
+        mockMvc.perform(get("/api/v1/recycle").param("sortBy", "size").param("sortOrder", "asc"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].name").value("old.txt"))
+            .andExpect(jsonPath("$.data.items[1].name").value("docs"));
+
+        mockMvc.perform(get("/api/v1/recycle").param("sortBy", "name").param("sortOrder", "desc"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].name").value("old.txt"))
+            .andExpect(jsonPath("$.data.items[1].name").value("docs"));
+
+        mockMvc.perform(get("/api/v1/recycle").param("sortBy", "invalid"))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.code").value(400));
     }
 
     private void softDelete(long nodeId) throws Exception {
