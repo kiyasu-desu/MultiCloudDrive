@@ -236,6 +236,60 @@ class OperationSnapshotQueryIntegrationTest {
         mockMvc.perform(get("/api/v1/snapshots/non-existent-batch")).andExpect(status().isNotFound());
     }
 
+    /**
+     * 端到端验证重名冲突（含回退根目录）与 {@code MOVE} 成环在列表与详情接口中均预判为不可回滚
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldPredictNameConflictAndMoveCycleAsNonRollbackableInListAndDetail() throws Exception {
+        // 1. RENAME 后原目录新建同名目录
+        long renParent = mkdir(0L, TEST_PREFIX + "pred-ren-p");
+        long renTarget = mkdir(renParent, TEST_PREFIX + "orig-name");
+        String renBatch = mutateBatch(patch("/api/v1/vfs/rename"),
+            Map.of("nodeId", renTarget, "newName", TEST_PREFIX + "new-name"));
+        mkdir(renParent, TEST_PREFIX + "orig-name");
+
+        mockMvc.perform(get("/api/v1/snapshots/" + renBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false))
+            .andExpect(jsonPath("$.data.nonRollbackReason").value(org.hamcrest.Matchers.containsString("同名")));
+        mockMvc.perform(get("/api/v1/snapshots").param("keyword", renBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].batchId").value(renBatch))
+            .andExpect(jsonPath("$.data.items[0].rollbackable").value(false))
+            .andExpect(jsonPath("$.data.items[0].nonRollbackReason").value(org.hamcrest.Matchers.containsString("同名")));
+
+        // 2. SOFT_DELETE 原父目录失效回退根目录且根目录存在同名目录
+        long delParent = mkdir(0L, TEST_PREFIX + "pred-del-p");
+        long delTarget = mkdir(delParent, TEST_PREFIX + "fb-dup");
+        String delBatch = mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(delTarget)));
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(delParent)));
+        mkdir(0L, TEST_PREFIX + "fb-dup");
+
+        mockMvc.perform(get("/api/v1/snapshots/" + delBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false))
+            .andExpect(jsonPath("$.data.nonRollbackReason").value(org.hamcrest.Matchers.containsString("同名")));
+
+        // 3. MOVE 回滚成环在列表与详情均预判为不可回滚
+        long cycA = mkdir(0L, TEST_PREFIX + "pred-cyc-a");
+        long cycB = mkdir(cycA, TEST_PREFIX + "pred-cyc-b");
+        String moveB = mutateBatch(patch("/api/v1/vfs/move"),
+            Map.of("nodeIds", List.of(cycB), "targetParentId", 0L));
+        mutateBatch(patch("/api/v1/vfs/move"), Map.of("nodeIds", List.of(cycA), "targetParentId", cycB));
+
+        mockMvc.perform(get("/api/v1/snapshots/" + moveB))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false))
+            .andExpect(jsonPath("$.data.nonRollbackReason").value(org.hamcrest.Matchers.containsString("循环引用")));
+        mockMvc.perform(get("/api/v1/snapshots").param("keyword", moveB))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].batchId").value(moveB))
+            .andExpect(jsonPath("$.data.items[0].rollbackable").value(false))
+            .andExpect(jsonPath("$.data.items[0].nonRollbackReason").value(org.hamcrest.Matchers.containsString("循环引用")));
+    }
+
     private long mkdir(long parentId, String name) throws Exception {
         String body = mockMvc.perform(post("/api/v1/vfs/mkdir").contentType(MediaType.APPLICATION_JSON)
                 .content(objectMapper.writeValueAsString(Map.of("parentId", parentId, "name", name))))
