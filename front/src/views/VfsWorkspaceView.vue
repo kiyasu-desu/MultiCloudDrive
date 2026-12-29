@@ -4,6 +4,7 @@ import {useRoute, useRouter} from 'vue-router'
 import {ElMessage} from 'element-plus'
 import {
   ArrowLeft,
+  Close,
   Delete,
   Document,
   Download,
@@ -15,6 +16,7 @@ import {
   Picture,
   Rank,
   Refresh,
+  RefreshLeft,
   Search,
   Tickets,
   Upload,
@@ -27,6 +29,7 @@ import {
   softDeleteNodes,
   type RecycleSoftDeleteResponse
 } from '@/api/recycle'
+import {rollbackSnapshotBatch} from '@/api/snapshots'
 import {
   createVfsDirectory,
   listVfsChildren,
@@ -41,7 +44,12 @@ import {
 import VfsMoveDialog from '@/components/vfs/VfsMoveDialog.vue'
 import VfsPreviewDialog from '@/components/vfs/VfsPreviewDialog.vue'
 import VfsUploadDialog from '@/components/vfs/VfsUploadDialog.vue'
-import {formatSoftDeleteMessage} from '@/utils/recycleSnapshot'
+import {
+  formatRollbackMessage,
+  formatShortBatchId,
+  formatSoftDeleteMessage,
+  type RecycleSnapshotTab
+} from '@/utils/recycleSnapshot'
 import {
   HEALTH_STATUS_META,
   formatBytes,
@@ -108,10 +116,19 @@ const movingNodes = ref<VfsNodeResponse[]>([])
 
 const DELETE_PREVIEW_LIMIT = 6
 
+interface RecentSoftDeleteBanner {
+  batchId: string
+  summary: string
+}
+
 const deleteVisible = ref(false)
 const deletingNodes = ref<VfsNodeResponse[]>([])
 const deleteError = ref('')
 const deleteSubmitting = ref(false)
+
+const recentSoftDelete = ref<RecentSoftDeleteBanner | null>(null)
+const undoSubmitting = ref(false)
+const undoError = ref('')
 
 const uploadVisible = ref(false)
 
@@ -402,6 +419,11 @@ async function handleSubmitSoftDelete() {
       nodeIds: deletingNodes.value.map((node) => node.id)
     })
     ElMessage.success(formatSoftDeleteMessage(result))
+    recentSoftDelete.value = {
+      batchId: result.batchId,
+      summary: formatSoftDeleteMessage(result)
+    }
+    undoError.value = ''
     deleteVisible.value = false
     clearSelection()
     await loadChildren()
@@ -410,6 +432,32 @@ async function handleSubmitSoftDelete() {
   } finally {
     deleteSubmitting.value = false
   }
+}
+
+async function handleUndoSoftDelete() {
+  if (undoSubmitting.value || !recentSoftDelete.value) return
+  undoSubmitting.value = true
+  undoError.value = ''
+  try {
+    const result = await rollbackSnapshotBatch(recentSoftDelete.value.batchId)
+    recentSoftDelete.value = null
+    ElMessage.success(formatRollbackMessage(result))
+    await loadChildren()
+  } catch (err) {
+    undoError.value = err instanceof Error ? err.message : '撤销软删除失败，请前往回收站或快照页处理'
+  } finally {
+    undoSubmitting.value = false
+  }
+}
+
+function goToRecycleView(tab: RecycleSnapshotTab) {
+  void router.push({path: '/recycle', query: {tab}})
+}
+
+function dismissUndoBanner() {
+  if (undoSubmitting.value) return
+  recentSoftDelete.value = null
+  undoError.value = ''
 }
 
 function handleDownload(row: VfsNodeResponse) {
@@ -460,7 +508,7 @@ onBeforeUnmount(() => {
       <div>
         <h1 class="page-title">VFS 统一文件工作台</h1>
         <p class="page-subtitle">
-          跨存储源统一逻辑目录视图，支持智能上传、在线流式预览、重命名、防成环批量移动与原生流式下载。
+          跨存储源统一逻辑目录视图，支持智能上传、在线流式预览、重命名、防成环批量移动、移入回收站与原生流式下载。
         </p>
       </div>
       <div class="header-actions">
@@ -613,6 +661,65 @@ onBeforeUnmount(() => {
           <el-button native-type="button" size="small" link @click="clearSelection">
             取消选择
           </el-button>
+        </div>
+      </div>
+
+      <div
+        v-if="recentSoftDelete"
+        class="undo-banner"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="undo-banner-main">
+          <div class="undo-banner-text">
+            <span>{{ recentSoftDelete.summary }}</span>
+            <el-tag size="small" type="info" effect="plain">
+              批次 {{ formatShortBatchId(recentSoftDelete.batchId) }}
+            </el-tag>
+          </div>
+          <p v-if="undoError" class="undo-banner-error" role="alert">
+            {{ undoError }}
+          </p>
+        </div>
+        <div class="undo-banner-actions">
+          <el-button
+            native-type="button"
+            size="small"
+            type="warning"
+            plain
+            :icon="RefreshLeft"
+            :loading="undoSubmitting"
+            @click="handleUndoSoftDelete"
+          >
+            立即撤销
+          </el-button>
+          <el-button
+            native-type="button"
+            size="small"
+            link
+            type="primary"
+            @click="goToRecycleView('recycle')"
+          >
+            前往回收站
+          </el-button>
+          <el-button
+            native-type="button"
+            size="small"
+            link
+            type="primary"
+            @click="goToRecycleView('snapshots')"
+          >
+            查看快照
+          </el-button>
+          <el-button
+            native-type="button"
+            size="small"
+            link
+            :icon="Close"
+            :disabled="undoSubmitting"
+            aria-label="关闭撤销提示"
+            @click="dismissUndoBanner"
+          />
         </div>
       </div>
 
@@ -1147,6 +1254,49 @@ onBeforeUnmount(() => {
 
 .selection-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.undo-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  margin-block-end: 12px;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  background-color: #fffbeb;
+  font-size: 0.85rem;
+  color: var(--mcd-text-primary);
+}
+
+.undo-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.undo-banner-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.undo-banner-error {
+  margin: 0;
+  font-size: 0.8rem;
+  color: #b91c1c;
+}
+
+.undo-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
