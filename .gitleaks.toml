@@ -1,0 +1,47 @@
+title = "MultiCloudDrive Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "mcd-crypto-master-key"
+description = "Detects hardcoded AES-256-GCM master key (MCD_CRYPTO_MASTER_KEY / master-key)"
+regex = '''(?i)(?:MCD_CRYPTO_MASTER_KEY|master-key)\s*[:=]\s*["']?([A-Za-z0-9+/]{40,}={0,2})["']?'''
+secretGroup = 1
+entropy = 3.2
+keywords = [
+  "mcd_crypto_master_key",
+  "master-key",
+]
+
+[[allowlists]]
+description = "Allow gitleaks config itself and pnpm lockfile"
+paths = [
+  '''^\.gitleaks\.toml$''',
+  '''^front/pnpm-lock\.yaml$''',
+]
+
+[[allowlists]]
+description = "Allow documented placeholder values in configs and examples"
+regexTarget = "secret"
+regexes = [
+  '''^CHANGE_ME_[A-Z0-9_]+$''',
+  '''^your_local_password_here$''',
+  '''^mcd_dev_change_me$''',
+  '''^minioadmin_change_me$''',
+]
+
+[[allowlists]]
+description = "Allow fixed test-only master keys (raw Base64 and decoded) and mock accessKey strictly under back/src/test/"
+condition = "AND"
+paths = [
+  '''^back/src/test/''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=$''',
+  '''^0123456789abcdef0123456789abcdef$''',
+  '''^ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=$''',
+  '''^fedcba9876543210fedcba9876543210$''',
+  '''^AKIA1234567890$''',
+]

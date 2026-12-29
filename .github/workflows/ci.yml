@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-latest
+    outputs:
+      back: ${{ steps.filter.outputs.back }}
+      front: ${{ steps.filter.outputs.front }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine changed areas
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "back=true" >> "$GITHUB_OUTPUT"
+            echo "front=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed_files=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
+          back="false"
+          front="false"
+
+          if printf '%s\n' "$changed_files" | grep -Eq '^(back/|docker/postgres/|\.github/workflows/ci\.yml$)'; then
+            back="true"
+          fi
+
+          if printf '%s\n' "$changed_files" | grep -Eq '^(front/|\.github/workflows/ci\.yml$)'; then
+            front="true"
+          fi
+
+          echo "back=${back}" >> "$GITHUB_OUTPUT"
+          echo "front=${front}" >> "$GITHUB_OUTPUT"
+
+  backend-ci:
+    name: Backend CI (Maven + PostgreSQL)
+    needs: changes
+    if: needs.changes.outputs.back == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: multiclouddrive_test
+          POSTGRES_USER: mcd
+          POSTGRES_PASSWORD: mcd_dev_change_me
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U mcd -d multiclouddrive_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: back/pom.xml
+
+      - name: Run backend tests
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: '5432'
+          TEST_DB_NAME: multiclouddrive_test
+          DB_USER: mcd
+          DB_PASSWORD: mcd_dev_change_me
+        run: mvn -B -f back/pom.xml test
+
+  frontend-ci:
+    name: Frontend CI (pnpm + Vitest + Build)
+    needs: changes
+    if: needs.changes.outputs.front == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: front
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: '11'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: front/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check
+        run: pnpm run type-check
+
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Build production bundle
+        run: pnpm run build
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - backend-ci
+      - frontend-ci
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate CI gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BACK_RESULT: ${{ needs.backend-ci.result }}
+          FRONT_RESULT: ${{ needs.frontend-ci.result }}
+        run: |
+          echo "changes=${CHANGES_RESULT}, backend-ci=${BACK_RESULT}, frontend-ci=${FRONT_RESULT}"
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::变更范围探测 Job 未成功（${CHANGES_RESULT}）。"
+            exit 1
+          fi
+          if [ "$BACK_RESULT" != "success" ] && [ "$BACK_RESULT" != "skipped" ]; then
+            echo "::error::Backend CI 未通过（${BACK_RESULT}）。"
+            exit 1
+          fi
+          if [ "$FRONT_RESULT" != "success" ] && [ "$FRONT_RESULT" != "skipped" ]; then
+            echo "::error::Frontend CI 未通过（${FRONT_RESULT}）。"
+            exit 1
+          fi
+          echo "✅ CI Gate 校验通过。"
