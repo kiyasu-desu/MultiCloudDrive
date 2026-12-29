@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import {ElMessage} from 'element-plus'
-import {Refresh, RefreshLeft, Search} from '@element-plus/icons-vue'
+import {Refresh, RefreshLeft, Search, View} from '@element-plus/icons-vue'
 import {
   listSnapshotBatches,
   rollbackSnapshotBatch,
@@ -21,6 +21,7 @@ import {
   getSnapshotStatusMeta
 } from '@/utils/recycleSnapshot'
 import {formatDateTime} from '@/utils/storageSource'
+import SnapshotDetailDrawer from './SnapshotDetailDrawer.vue'
 
 interface RollbackNotice {
   type: 'success' | 'warning'
@@ -54,6 +55,10 @@ const rollbackVisible = ref(false)
 const rollbackTarget = ref<SnapshotBatchSummary | null>(null)
 const rollbackSubmitting = ref(false)
 const rollbackError = ref('')
+
+const detailDrawerRef = ref<{ refresh: () => Promise<void> } | null>(null)
+const detailVisible = ref(false)
+const detailBatchId = ref<string | null>(null)
 
 let loadSeq = 0
 let searchDebounceTimer: number | null = null
@@ -172,6 +177,15 @@ function openRollbackDialog(row: SnapshotBatchSummary) {
   rollbackVisible.value = true
 }
 
+function openDetailDrawer(row: SnapshotBatchSummary) {
+  detailBatchId.value = row.batchId
+  detailVisible.value = true
+}
+
+function handleDrawerRequestRollback(batch: SnapshotBatchSummary) {
+  openRollbackDialog(batch)
+}
+
 function handleRollbackVisibleChange(nextVisible: boolean) {
   if (!nextVisible && rollbackSubmitting.value) {
     return
@@ -208,6 +222,9 @@ async function handleConfirmRollback() {
     rollbackVisible.value = false
     emit('rolled-back', result)
     await loadSnapshots()
+    if (detailVisible.value && detailBatchId.value === result.batchId) {
+      await detailDrawerRef.value?.refresh()
+    }
   } catch (err) {
     rollbackError.value =
       err instanceof Error ? err.message : '回滚失败，节点状态可能已发生变更，请刷新后重试'
@@ -406,33 +423,45 @@ defineExpose({
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" width="135" fixed="right">
+          <el-table-column label="操作" width="195" fixed="right">
             <template #default="{ row }">
-              <el-button
-                v-if="row.rollbackable"
-                link
-                type="primary"
-                native-type="button"
-                :icon="RefreshLeft"
-                :disabled="rollbackSubmitting"
-                :aria-label="`一键回滚 ${formatSnapshotBatchHeadline(row)}`"
-                @click="openRollbackDialog(row)"
-              >
-                一键回滚
-              </el-button>
-              <el-tooltip v-else :content="getNonRollbackReason(row)" placement="top">
-                <span class="action-tooltip-wrap">
-                  <el-button
-                    link
-                    type="info"
-                    native-type="button"
-                    :icon="RefreshLeft"
-                    disabled
-                  >
-                    一键回滚
-                  </el-button>
-                </span>
-              </el-tooltip>
+              <div class="row-actions">
+                <el-button
+                  link
+                  type="primary"
+                  native-type="button"
+                  :icon="View"
+                  :aria-label="`详情 ${formatSnapshotBatchHeadline(row)}`"
+                  @click="openDetailDrawer(row)"
+                >
+                  详情
+                </el-button>
+                <el-button
+                  v-if="row.rollbackable"
+                  link
+                  type="primary"
+                  native-type="button"
+                  :icon="RefreshLeft"
+                  :disabled="rollbackSubmitting"
+                  :aria-label="`一键回滚 ${formatSnapshotBatchHeadline(row)}`"
+                  @click="openRollbackDialog(row)"
+                >
+                  一键回滚
+                </el-button>
+                <el-tooltip v-else :content="getNonRollbackReason(row)" placement="top">
+                  <span class="action-tooltip-wrap">
+                    <el-button
+                      link
+                      type="info"
+                      native-type="button"
+                      :icon="RefreshLeft"
+                      disabled
+                    >
+                      一键回滚
+                    </el-button>
+                  </span>
+                </el-tooltip>
+              </div>
             </template>
           </el-table-column>
         </el-table>
@@ -457,6 +486,7 @@ defineExpose({
       :model-value="rollbackVisible"
       title="确认一键回滚操作快照"
       width="min(500px, 94vw)"
+      append-to-body
       destroy-on-close
       :close-on-click-modal="!rollbackSubmitting"
       :close-on-press-escape="!rollbackSubmitting"
@@ -523,6 +553,14 @@ defineExpose({
         </div>
       </template>
     </el-dialog>
+
+    <SnapshotDetailDrawer
+      ref="detailDrawerRef"
+      v-model="detailVisible"
+      :batch-id="detailBatchId"
+      :rollback-busy="rollbackSubmitting"
+      @request-rollback="handleDrawerRequestRollback"
+    />
   </div>
 </template>
 
@@ -542,6 +580,7 @@ defineExpose({
 
 .filter-controls,
 .toolbar-actions,
+.row-actions,
 .dialog-footer {
   display: flex;
   flex-wrap: wrap;
