@@ -57,10 +57,10 @@ class OperationSnapshotRollbackServiceImplTest {
     private OperationSnapshotRollbackServiceImpl service;
 
     /**
-     * 验证空白/不存在 404、已回滚 409 与未支持操作类型 400
+     * 验证空白/不存在 404 与已回滚 409
      */
     @Test
-    void shouldRejectMissingRolledBackAndUnsupportedBatches() {
+    void shouldRejectMissingAndRolledBackBatches() {
         assertThatThrownBy(() -> service.rollbackBatch("  "))
             .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.NOT_FOUND);
 
@@ -73,12 +73,6 @@ class OperationSnapshotRollbackServiceImplTest {
         when(operationSnapshotMapper.selectByBatchIdForUpdate("b-rb")).thenReturn(List.of(rolled));
         assertThatThrownBy(() -> service.rollbackBatch("b-rb"))
             .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
-
-        OperationSnapshot unsupported = snap(2L, "b-rst", OperationType.RESTORE, 10L, SnapshotStatus.COMMITTED,
-            state(VirtualNodeType.DIR, 0L, "a"), state(VirtualNodeType.DIR, 0L, "a"));
-        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-rst")).thenReturn(List.of(unsupported));
-        assertThatThrownBy(() -> service.rollbackBatch("b-rst"))
-            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.BAD_REQUEST);
     }
 
     /**
@@ -225,6 +219,53 @@ class OperationSnapshotRollbackServiceImplTest {
             .thenReturn(node(88L, 0L, VirtualNodeType.FILE, "dup.txt", "/dup.txt", VirtualNodeStatus.ACTIVE));
         assertThatThrownBy(() -> service.rollbackBatch("b-dd"))
             .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+    }
+
+    /**
+     * 验证 RESTORE 逆向回滚恢复回收态与原路径、目录新增子节点 409 拦截与单文件跳过子节点查询
+     */
+    @Test
+    void shouldRollbackRestoreAndBlockNewerChildren() {
+        Instant deletedAt = Instant.parse("2026-12-29T08:00:00Z");
+        OperationSnapshot rstDir = snap(50L, "b-rst-d", OperationType.RESTORE, 2L, SnapshotStatus.COMMITTED,
+            new NodeStateSnapshot(VirtualNodeType.DIR, 0L, "docs", "/work/docs", VirtualNodeStatus.RECYCLED, 1L, deletedAt),
+            state(VirtualNodeType.DIR, 5L, "docs"));
+        VirtualNode archive = node(5L, 0L, VirtualNodeType.DIR, "archive", "/archive", VirtualNodeStatus.ACTIVE);
+        VirtualNode dir = node(2L, 5L, VirtualNodeType.DIR, "docs", "/archive/docs", VirtualNodeStatus.ACTIVE);
+        VirtualNode child = node(3L, 2L, VirtualNodeType.FILE, "sub.txt", "/archive/docs/sub.txt", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-rst-d")).thenReturn(List.of(rstDir));
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection()))
+            .thenReturn(List.of(archive, dir, child));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(2L, 50L)));
+        when(virtualNodeMapper.selectActiveDescendantIds(anyCollection())).thenReturn(List.of(3L));
+        when(operationSnapshotMapper.selectRestoreSnapshotIdsWithNewerChildren(List.of(50L))).thenReturn(List.of());
+        when(virtualNodeMapper.markRecycledWithPath(eq(2L), eq(0L), eq("/work/docs"), eq(1L), eq(deletedAt), any(Instant.class))).thenReturn(1);
+        when(virtualNodeMapper.markRecycledWithPath(eq(3L), eq(2L), eq("/work/docs/sub.txt"), eq(2L), eq(deletedAt), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-rst-d"), any(Instant.class))).thenReturn(1);
+
+        SnapshotRollbackResponse dirResp = service.rollbackBatch("b-rst-d");
+        assertThat(dirResp.opType()).isEqualTo(OperationType.RESTORE);
+        assertThat(dirResp.restoredCount()).isEqualTo(1);
+        assertThat(dirResp.cascadedDescendantCount()).isEqualTo(1);
+        assertThat(dirResp.fallbackToRootCount()).isZero();
+
+        when(operationSnapshotMapper.selectRestoreSnapshotIdsWithNewerChildren(List.of(50L))).thenReturn(List.of(50L));
+        assertThatThrownBy(() -> service.rollbackBatch("b-rst-d"))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+
+        OperationSnapshot rstFile = snap(51L, "b-rst-f", OperationType.RESTORE, 6L, SnapshotStatus.COMMITTED,
+            new NodeStateSnapshot(VirtualNodeType.FILE, 0L, "f.txt", "/work/f.txt", VirtualNodeStatus.RECYCLED, 1L, deletedAt),
+            state(VirtualNodeType.FILE, 0L, "f.txt"));
+        VirtualNode fileNode = node(6L, 0L, VirtualNodeType.FILE, "f.txt", "/f.txt", VirtualNodeStatus.ACTIVE);
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-rst-f")).thenReturn(List.of(rstFile));
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(anyCollection(), anyCollection())).thenReturn(List.of(fileNode));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(6L, 51L)));
+        when(virtualNodeMapper.markRecycledWithPath(eq(6L), eq(0L), eq("/work/f.txt"), eq(1L), eq(deletedAt), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-rst-f"), any(Instant.class))).thenReturn(1);
+
+        assertThat(service.rollbackBatch("b-rst-f").restoredCount()).isEqualTo(1);
+        verify(operationSnapshotMapper, never()).selectRestoreSnapshotIdsWithNewerChildren(List.of(51L));
     }
 
     private OperationSnapshot snap(

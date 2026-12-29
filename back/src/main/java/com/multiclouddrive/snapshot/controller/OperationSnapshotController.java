@@ -67,7 +67,7 @@ public class OperationSnapshotController {
     }
 
     /**
-     * 按批次号一键原子回滚操作快照（当前支持 {@code RENAME} 与 {@code MOVE}）
+     * 按批次号一键原子回滚操作快照（支持全部 5 类操作类型）
      *
      * @param batchId 操作批次 UUID
      * @return 回滚统计与完成时间响应

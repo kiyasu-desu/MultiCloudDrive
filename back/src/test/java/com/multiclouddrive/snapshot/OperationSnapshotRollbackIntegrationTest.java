@@ -1,6 +1,7 @@
 package com.multiclouddrive.snapshot;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.multiclouddrive.recycle.service.RecycleSoftDeleteService;
 import com.multiclouddrive.snapshot.entity.OperationSnapshot;
 import com.multiclouddrive.snapshot.mapper.OperationSnapshotMapper;
 import com.multiclouddrive.snapshot.model.NodeStateSnapshot;
@@ -71,6 +72,12 @@ class OperationSnapshotRollbackIntegrationTest {
      */
     @Autowired
     private VirtualNodeMapper virtualNodeMapper;
+
+    /**
+     * 软删除服务（用于构造 DEDUP_CLEAN 快照）
+     */
+    @Autowired
+    private RecycleSoftDeleteService recycleSoftDeleteService;
 
     /**
      * 编程式事务模板
@@ -190,6 +197,83 @@ class OperationSnapshotRollbackIntegrationTest {
         mutateBatch(patch("/api/v1/vfs/move"), Map.of("nodeIds", List.of(seq), "targetParentId", p2));
         mockMvc.perform(post("/api/v1/snapshots/" + seqRen + "/rollback")).andExpect(status().isConflict());
         mockMvc.perform(post("/api/v1/snapshots/unknown-batch/rollback")).andExpect(status().isNotFound());
+    }
+
+    /**
+     * 端到端验证 SOFT_DELETE/DEDUP_CLEAN/RESTORE 链式回滚、历史隔离、重名/PURGED/新增子项拦截
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRollbackSoftDeleteDedupCleanAndRestoreChainEndToEnd() throws Exception {
+        long work = mkdir(0L, TEST_PREFIX + "work");
+        long archive = mkdir(0L, TEST_PREFIX + "archive");
+        long docs = mkdir(work, "docs");
+        long sub = mkdir(docs, "sub");
+        long isolated = mkdir(docs, "old-iso");
+
+        // 历史已删除隔离项 + 软删除 docs + 还原至 /archive -> 链式回滚 RESTORE -> 父改名 -> 回滚 SOFT_DELETE
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(isolated)));
+        String delDocs = mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(docs)));
+        String rstDocs = mutateBatch(post("/api/v1/recycle/restore"), Map.of("nodeIds", List.of(docs), "targetParentId", archive));
+        mockMvc.perform(post("/api/v1/snapshots/" + delDocs + "/rollback")).andExpect(status().isConflict());
+        mockMvc.perform(post("/api/v1/snapshots/" + rstDocs + "/rollback"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.opType").value("RESTORE"))
+            .andExpect(jsonPath("$.data.cascadedDescendantCount").value(1));
+        VirtualNode docsRecycled = virtualNodeMapper.selectById(docs);
+        assertThat(docsRecycled.getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(docsRecycled.getParentId()).isZero();
+        assertThat(docsRecycled.getOriginalParentId()).isEqualTo(work);
+        assertThat(docsRecycled.getLogicalPath()).isEqualTo("/" + TEST_PREFIX + "work/docs");
+        assertThat(virtualNodeMapper.selectById(sub).getLogicalPath()).isEqualTo("/" + TEST_PREFIX + "work/docs/sub");
+
+        mutateBatch(patch("/api/v1/vfs/rename"), Map.of("nodeId", work, "newName", TEST_PREFIX + "work-v2"));
+        mockMvc.perform(post("/api/v1/snapshots/" + delDocs + "/rollback"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.opType").value("SOFT_DELETE"))
+            .andExpect(jsonPath("$.data.cascadedDescendantCount").value(1))
+            .andExpect(jsonPath("$.data.fallbackToRootCount").value(0));
+        assertThat(virtualNodeMapper.selectById(sub).getLogicalPath()).isEqualTo("/" + TEST_PREFIX + "work-v2/docs/sub");
+        assertThat(virtualNodeMapper.selectById(isolated).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(virtualNodeMapper.selectById(isolated).getParentId()).isZero();
+
+        // DEDUP_CLEAN 原父失效回退根目录；重名冲突事务回滚；PURGED 拦截
+        long ddParent = mkdir(0L, TEST_PREFIX + "dd-p");
+        long ddDir = mkdir(ddParent, TEST_PREFIX + "dd-item");
+        String ddBatch = recycleSoftDeleteService.softDeleteNodes(List.of(ddDir), OperationType.DEDUP_CLEAN).batchId();
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(ddParent)));
+        long dup = mkdir(0L, TEST_PREFIX + "dd-item");
+        mockMvc.perform(post("/api/v1/snapshots/" + ddBatch + "/rollback")).andExpect(status().isConflict());
+        assertThat(operationSnapshotMapper.selectByBatchId(ddBatch).get(0).getStatus()).isEqualTo(SnapshotStatus.COMMITTED);
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(dup)));
+        mockMvc.perform(post("/api/v1/snapshots/" + ddBatch + "/rollback"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.opType").value("DEDUP_CLEAN"))
+            .andExpect(jsonPath("$.data.fallbackToRootCount").value(1));
+
+        long pg = mkdir(0L, TEST_PREFIX + "pg");
+        String pgDel = mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(pg)));
+        mockMvc.perform(post("/api/v1/recycle/purge").contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(pg)))))
+            .andExpect(status().isOk());
+        mockMvc.perform(post("/api/v1/snapshots/" + pgDel + "/rollback")).andExpect(status().isConflict());
+
+        // RESTORE 后父目录更名不误拦，新建子项或移入旧目录则拦截 409
+        long rp = mkdir(0L, TEST_PREFIX + "rp");
+        long rd = mkdir(rp, "rd");
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(rd)));
+        String rdRst = mutateBatch(post("/api/v1/recycle/restore"), Map.of("nodeIds", List.of(rd)));
+        mutateBatch(patch("/api/v1/vfs/rename"), Map.of("nodeId", rp, "newName", TEST_PREFIX + "rp-v2"));
+        mockMvc.perform(get("/api/v1/snapshots/" + rdRst))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(true));
+        long newcomer = mkdir(rd, "fresh");
+        mockMvc.perform(post("/api/v1/snapshots/" + rdRst + "/rollback")).andExpect(status().isConflict());
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(newcomer)));
+        long oldMover = mkdir(0L, TEST_PREFIX + "old-mv");
+        mutateBatch(patch("/api/v1/vfs/move"), Map.of("nodeIds", List.of(oldMover), "targetParentId", rd));
+        mockMvc.perform(post("/api/v1/snapshots/" + rdRst + "/rollback")).andExpect(status().isConflict());
     }
 
     private long mkdir(long parentId, String name) throws Exception {

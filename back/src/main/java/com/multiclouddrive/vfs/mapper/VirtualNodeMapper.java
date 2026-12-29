@@ -301,6 +301,30 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
     );
 
     /**
+     * 将处于 {@code ACTIVE} 状态的虚拟节点逆向回滚为 {@code RECYCLED}，并同步恢复其删除前逻辑路径与回收元信息
+     *
+     * @param id               虚拟节点主键 ID
+     * @param parentId         回收后的父节点 ID（顶层节点为 {@code 0}，级联后代保留内部 {@code parentId}）
+     * @param logicalPath      恢复后的逻辑路径
+     * @param originalParentId 软删除前的父节点 ID
+     * @param deletedAt        原移入虚拟回收站的时间
+     * @param updatedAt        更新时间
+     * @return 受影响行数（非活跃或不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE virtual_node "
+        + "SET parent_id = #{parentId}, logical_path = #{logicalPath}, status = 'RECYCLED', "
+        + "original_parent_id = #{originalParentId}, deleted_at = #{deletedAt}, updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND status = 'ACTIVE'")
+    int markRecycledWithPath(
+        @Param("id") Long id,
+        @Param("parentId") Long parentId,
+        @Param("logicalPath") String logicalPath,
+        @Param("originalParentId") Long originalParentId,
+        @Param("deletedAt") Instant deletedAt,
+        @Param("updatedAt") Instant updatedAt
+    );
+
+    /**
      * 使用单条递归 CTE 查询虚拟回收站全部顶层条目（{@code parent_id = 0 AND status = 'RECYCLED'}），
      * 并聚合目录随同回收子树统计、原父目录可达活跃状态与脱敏存储源摘要
      *

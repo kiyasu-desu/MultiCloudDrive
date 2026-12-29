@@ -94,6 +94,11 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
     private static final String MSG_CONCURRENT_MODIFIED = "目录或节点正在被并发修改，请刷新后重试";
 
     /**
+     * 已还原目录存在新增或变更的活跃子节点提示
+     */
+    private static final String MSG_RESTORED_DIR_MODIFIED = "已还原目录内存在新增或变更的活跃子节点，请先处理后再回滚";
+
+    /**
      * 操作快照表 Mapper
      */
     private final OperationSnapshotMapper operationSnapshotMapper;
@@ -120,9 +125,7 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
             case RENAME -> rollbackRename(trimmedBatchId, snapshots);
             case MOVE -> rollbackMove(trimmedBatchId, snapshots);
             case SOFT_DELETE, DEDUP_CLEAN -> rollbackSoftDelete(trimmedBatchId, opType, snapshots);
-            case RESTORE -> throw new BusinessException(
-                ErrorCode.BAD_REQUEST, "当前暂不支持回滚该类型操作快照: " + opType.name()
-            );
+            case RESTORE -> rollbackRestore(trimmedBatchId, snapshots);
         };
     }
 
@@ -279,6 +282,120 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
         log.info("回滚软删除/查重清理快照批次成功: batchId={}, opType={}, restored={}, cascaded={}, fallbackToRoot={}",
             batchId, opType, plans.size(), descendants.size(), fallbackCount);
         return new SnapshotRollbackResponse(batchId, opType, plans.size(), descendants.size(), fallbackCount, now);
+    }
+
+    private SnapshotRollbackResponse rollbackRestore(String batchId, List<OperationSnapshot> snapshots) {
+        Set<Long> targetIds = collectTargetNodeIds(snapshots);
+        List<Long> dirIds = collectTargetDirIds(snapshots);
+        Map<Long, VirtualNode> lockedById = lockNodesAsMap(targetIds, dirIds);
+        validateCommonConsistency(snapshots, lockedById);
+        if (!dirIds.isEmpty()) {
+            verifyLockedActiveDescendantsComplete(dirIds, lockedById);
+        }
+
+        List<Long> restoreDirSnapshotIds = new ArrayList<>();
+        for (OperationSnapshot row : snapshots) {
+            VirtualNode current = lockedById.get(row.getTargetNodeId());
+            if (current.getStatus() != VirtualNodeStatus.ACTIVE) {
+                throw new BusinessException(ErrorCode.CONFLICT, MSG_STATE_MISMATCH);
+            }
+            validateActiveAncestorChain(current, lockedById);
+            if (row.getAfterState().nodeType() == VirtualNodeType.DIR) {
+                restoreDirSnapshotIds.add(row.getId());
+            }
+        }
+        if (!restoreDirSnapshotIds.isEmpty()) {
+            List<Long> blockedIds = operationSnapshotMapper.selectRestoreSnapshotIdsWithNewerChildren(restoreDirSnapshotIds);
+            if (blockedIds != null && !blockedIds.isEmpty()) {
+                throw new BusinessException(ErrorCode.CONFLICT, MSG_RESTORED_DIR_MODIFIED);
+            }
+        }
+
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        List<RollbackPlan> plans = new ArrayList<>(snapshots.size());
+        Map<Long, Instant> deletedAtByRoot = HashMap.newHashMap(snapshots.size());
+        for (OperationSnapshot row : snapshots) {
+            VirtualNode current = lockedById.get(row.getTargetNodeId());
+            NodeStateSnapshot before = row.getBeforeState();
+            String restorePath = before.logicalPath() != null && before.logicalPath().startsWith(VfsPathSupport.ROOT_PATH)
+                ? before.logicalPath()
+                : current.getLogicalPath();
+            long origParentId = before.originalParentId() != null
+                ? before.originalParentId()
+                : VfsPathSupport.ROOT_PARENT_ID;
+            Instant deletedAt = before.deletedAt() != null ? before.deletedAt() : now;
+            deletedAtByRoot.put(current.getId(), deletedAt);
+            applyMarkRecycledWithPath(current.getId(), VfsPathSupport.ROOT_PARENT_ID, restorePath, origParentId, deletedAt, now);
+            plans.add(new RollbackPlan(current, VfsPathSupport.ROOT_PARENT_ID, current.getName(), restorePath));
+        }
+
+        int cascadedCount = 0;
+        Map<Long, List<VirtualNode>> childrenByParent = HashMap.newHashMap(lockedById.size());
+        for (VirtualNode n : lockedById.values()) {
+            if (n != null && n.getStatus() == VirtualNodeStatus.ACTIVE && n.getParentId() != null) {
+                childrenByParent.computeIfAbsent(n.getParentId(), k -> new ArrayList<>()).add(n);
+            }
+        }
+        Comparator<VirtualNode> byId = Comparator.comparing(VirtualNode::getId);
+        for (List<VirtualNode> children : childrenByParent.values()) {
+            children.sort(byId);
+        }
+        Set<Long> visited = HashSet.newHashSet(lockedById.size());
+        Deque<RestoreRecycleCursor> queue = new ArrayDeque<>();
+        for (RollbackPlan plan : plans) {
+            if (plan.node().getNodeType() == VirtualNodeType.DIR && visited.add(plan.node().getId())) {
+                queue.add(new RestoreRecycleCursor(
+                    plan.node().getId(), plan.newLogicalPath(), deletedAtByRoot.get(plan.node().getId()), 0
+                ));
+            }
+        }
+        while (!queue.isEmpty()) {
+            RestoreRecycleCursor cursor = queue.poll();
+            List<VirtualNode> children = childrenByParent.get(cursor.nodeId());
+            if (children == null || children.isEmpty()) {
+                continue;
+            }
+            for (VirtualNode child : children) {
+                if (!visited.add(child.getId())) {
+                    throw new BusinessException(ErrorCode.CONFLICT, "目录结构异常，检测到循环引用");
+                }
+                if (cursor.depth() >= MAX_ANCESTOR_DEPTH) {
+                    throw new BusinessException(ErrorCode.BAD_REQUEST, "目录层级超出最大允许深度");
+                }
+                String childPath = VfsPathSupport.joinLogicalPath(cursor.logicalPath(), child.getName());
+                applyMarkRecycledWithPath(
+                    child.getId(), child.getParentId(), childPath, child.getParentId(), cursor.deletedAt(), now
+                );
+                cascadedCount++;
+                if (child.getNodeType() == VirtualNodeType.DIR) {
+                    queue.add(new RestoreRecycleCursor(child.getId(), childPath, cursor.deletedAt(), cursor.depth() + 1));
+                }
+            }
+        }
+
+        int marked = operationSnapshotMapper.markBatchRolledBack(batchId, now);
+        if (marked != snapshots.size()) {
+            throw new BusinessException(ErrorCode.CONFLICT, MSG_CONCURRENT_MODIFIED);
+        }
+        log.info("逆向回滚 RESTORE 快照批次成功: batchId={}, restored={}, cascaded={}",
+            batchId, plans.size(), cascadedCount);
+        return new SnapshotRollbackResponse(batchId, OperationType.RESTORE, plans.size(), cascadedCount, 0, now);
+    }
+
+    private void applyMarkRecycledWithPath(
+        Long id,
+        Long parentId,
+        String logicalPath,
+        Long originalParentId,
+        Instant deletedAt,
+        Instant updatedAt
+    ) {
+        int affected = virtualNodeMapper.markRecycledWithPath(
+            id, parentId, logicalPath, originalParentId, deletedAt, updatedAt
+        );
+        if (affected != SINGLE_AFFECTED_ROW) {
+            throw new BusinessException(ErrorCode.CONFLICT, MSG_CONCURRENT_MODIFIED);
+        }
     }
 
     private void applyMarkRestored(Long id, Long parentId, String path, Instant now, String name) {
@@ -579,5 +696,16 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
      * @param depth       相对根回滚目录的深度
      */
     private record PathCursor(Long nodeId, String logicalPath, int depth) {
+    }
+
+    /**
+     * {@code RESTORE} 逆向回滚为回收态时的子树游标
+     *
+     * @param nodeId      当前目录节点 ID
+     * @param logicalPath 当前目录恢复后的逻辑路径
+     * @param deletedAt   原顶层删除时间
+     * @param depth       相对根回滚目录的深度
+     */
+    private record RestoreRecycleCursor(Long nodeId, String logicalPath, Instant deletedAt, int depth) {
     }
 }
