@@ -152,34 +152,38 @@ public interface OperationSnapshotMapper extends BaseMapper<OperationSnapshot> {
     List<NodeLatestSnapshotProjection> selectLatestCommittedSnapshotIds(@Param("nodeIds") Collection<Long> nodeIds);
 
     /**
-     * 检测已还原目录的 {@code RESTORE} 快照在还原后是否出现新增、变更或新移入的活跃子节点
+     * 检测已还原目录的 {@code RESTORE} 快照在还原后是否出现新增、未回滚的较新修改/迁入，
+     * 或被更早批次在本次还原之后逆序回滚而重新放回的活跃子节点
      *
      * @param snapshotIds 待检查的 {@code RESTORE} 快照主键 ID 集合（调用方须确保非空）
      * @return 存在较新活跃子节点的快照主键 ID 列表（升序）
      */
     @Select("<script>"
         + "WITH RECURSIVE restore_roots AS ("
-        + "SELECT os.id AS snapshot_id, os.created_at AS snap_created_at, "
-        + "vn.id AS root_id, vn.updated_at AS root_updated_at "
+        + "SELECT os.id AS snapshot_id, os.created_at AS snap_created_at, vn.id AS root_id "
         + "FROM operation_snapshot os INNER JOIN virtual_node vn ON vn.id = os.target_node_id "
         + "WHERE os.id IN "
         + "<foreach collection='snapshotIds' item='sid' open='(' separator=',' close=')'>#{sid}</foreach> "
         + "AND os.op_type = 'RESTORE' AND os.status = 'COMMITTED' "
         + "AND vn.node_type = 'DIR' AND vn.status = 'ACTIVE'"
         + "), down_active AS ("
-        + "SELECT r.snapshot_id, r.snap_created_at, r.root_updated_at, r.root_id AS id, 0 AS depth, "
-        + "ARRAY[r.root_id] AS visited, CAST(NULL AS TIMESTAMPTZ) AS created_at, CAST(NULL AS TIMESTAMPTZ) AS updated_at "
+        + "SELECT r.snapshot_id, r.snap_created_at, r.root_id AS id, 0 AS depth, "
+        + "ARRAY[r.root_id] AS visited, CAST(NULL AS TIMESTAMPTZ) AS created_at "
         + "FROM restore_roots r "
         + "UNION ALL "
-        + "SELECT d.snapshot_id, d.snap_created_at, d.root_updated_at, c.id, d.depth + 1, "
-        + "d.visited || c.id, c.created_at, c.updated_at "
+        + "SELECT d.snapshot_id, d.snap_created_at, c.id, d.depth + 1, "
+        + "d.visited || c.id, c.created_at "
         + "FROM virtual_node c INNER JOIN down_active d ON c.parent_id = d.id "
         + "WHERE c.status = 'ACTIVE' AND d.depth &lt; 1024 AND NOT (c.id = ANY(d.visited))"
         + ") "
         + "SELECT DISTINCT d.snapshot_id FROM down_active d "
-        + "WHERE d.depth &gt; 0 AND (d.created_at &gt; d.snap_created_at OR d.updated_at &gt; d.root_updated_at "
+        + "WHERE d.depth &gt; 0 AND ("
+        + "d.created_at &gt; d.snap_created_at "
         + "OR EXISTS (SELECT 1 FROM operation_snapshot os2 WHERE os2.target_node_id = d.id "
-        + "AND os2.status = 'COMMITTED' AND os2.id &gt; d.snapshot_id)) "
+        + "AND os2.status = 'COMMITTED' AND os2.id &gt; d.snapshot_id) "
+        + "OR EXISTS (SELECT 1 FROM operation_snapshot os3 WHERE os3.target_node_id = d.id "
+        + "AND os3.status = 'ROLLED_BACK' AND os3.rolled_back_at &gt; d.snap_created_at AND os3.id &lt; d.snapshot_id)"
+        + ") "
         + "ORDER BY d.snapshot_id"
         + "</script>")
     List<Long> selectRestoreSnapshotIdsWithNewerChildren(@Param("snapshotIds") Collection<Long> snapshotIds);

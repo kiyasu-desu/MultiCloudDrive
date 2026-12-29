@@ -171,6 +171,113 @@ class OperationSnapshotQueryServiceImplTest {
             .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.NOT_FOUND);
     }
 
+    /**
+     * 验证回滚预判拦截目标目录重名冲突（含失效父目录回退根目录）与 {@code MOVE} 成环（含同批次移动子树）
+     */
+    @Test
+    void shouldPredictNameConflictAndMoveCycleAsNonRollbackable() {
+        Instant now = Instant.parse("2026-12-29T10:00:00Z");
+
+        OperationSnapshot renConflict = snap(30L, "b-ren-dup", OperationType.RENAME, 1L, SnapshotStatus.COMMITTED, now,
+            state(VirtualNodeType.FILE, 10L, "orig.txt", "/p/orig.txt", VirtualNodeStatus.ACTIVE),
+            state(VirtualNodeType.FILE, 10L, "curr.txt", "/p/curr.txt", VirtualNodeStatus.ACTIVE));
+        VirtualNode renNode = node(1L, VirtualNodeType.FILE, 10L, "curr.txt", "/p/curr.txt", VirtualNodeStatus.ACTIVE);
+        VirtualNode dupInParent = node(99L, VirtualNodeType.FILE, 10L, "orig.txt", "/p/orig.txt", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchId("b-ren-dup")).thenReturn(List.of(renConflict));
+        when(virtualNodeMapper.selectByIds(anyCollection())).thenReturn(List.of(renNode));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(1L, 30L)));
+        when(virtualNodeMapper.selectActiveIdParentNameByParentIds(anyCollection())).thenReturn(List.of(dupInParent));
+
+        SnapshotBatchDetailResponse renDetail = service.getBatchDetail("b-ren-dup");
+        assertThat(renDetail.rollbackable()).isFalse();
+        assertThat(renDetail.nonRollbackReason()).contains("同名");
+
+        // SOFT_DELETE 原父目录失效回退根目录且根目录存在同名节点
+        OperationSnapshot delFallback = snap(31L, "b-del-dup", OperationType.SOFT_DELETE, 2L, SnapshotStatus.COMMITTED, now,
+            state(VirtualNodeType.FILE, 88L, "lost.txt", "/gone/lost.txt", VirtualNodeStatus.ACTIVE),
+            state(VirtualNodeType.FILE, 0L, "lost.txt", "/gone/lost.txt", VirtualNodeStatus.RECYCLED));
+        VirtualNode delNode = node(2L, VirtualNodeType.FILE, 0L, "lost.txt", "/gone/lost.txt", VirtualNodeStatus.RECYCLED);
+        VirtualNode goneParent = node(88L, VirtualNodeType.DIR, 0L, "gone", "/gone", VirtualNodeStatus.RECYCLED);
+        VirtualNode rootDup = node(100L, VirtualNodeType.FILE, 0L, "lost.txt", "/lost.txt", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchId("b-del-dup")).thenReturn(List.of(delFallback));
+        when(virtualNodeMapper.selectByIds(anyCollection())).thenAnswer(inv -> {
+            java.util.Collection<Long> req = inv.getArgument(0);
+            if (req.contains(2L)) {
+                return List.of(delNode);
+            }
+            return List.of(goneParent);
+        });
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(2L, 31L)));
+        when(virtualNodeMapper.selectActiveIdParentNameByParentIds(anyCollection())).thenReturn(List.of(rootDup));
+
+        SnapshotBatchDetailResponse delDetail = service.getBatchDetail("b-del-dup");
+        assertThat(delDetail.rollbackable()).isFalse();
+        assertThat(delDetail.nonRollbackReason()).contains("同名");
+
+        // MOVE 回滚目标父目录位于自身子孙目录下 -> 拦截循环引用
+        OperationSnapshot moveSelfCycle = snap(32L, "b-mv-cyc", OperationType.MOVE, 5L, SnapshotStatus.COMMITTED, now,
+            state(VirtualNodeType.DIR, 6L, "dirA", "/dirB/dirA", VirtualNodeStatus.ACTIVE),
+            state(VirtualNodeType.DIR, 0L, "dirA", "/dirA", VirtualNodeStatus.ACTIVE));
+        VirtualNode dirA = node(5L, VirtualNodeType.DIR, 0L, "dirA", "/dirA", VirtualNodeStatus.ACTIVE);
+        VirtualNode dirB = node(6L, VirtualNodeType.DIR, 5L, "dirB", "/dirA/dirB", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchId("b-mv-cyc")).thenReturn(List.of(moveSelfCycle));
+        when(virtualNodeMapper.selectByIds(anyCollection())).thenAnswer(inv -> {
+            java.util.Collection<Long> req = inv.getArgument(0);
+            if (req.contains(5L)) {
+                return List.of(dirA);
+            }
+            return List.of(dirB);
+        });
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(5L, 32L)));
+
+        SnapshotBatchDetailResponse cycDetail = service.getBatchDetail("b-mv-cyc");
+        assertThat(cycDetail.rollbackable()).isFalse();
+        assertThat(cycDetail.nonRollbackReason()).contains("循环引用");
+
+        // 同批次移动目录：将 dirC 移回 dirD 子树内，且 dirD 也在本批次移动 -> 拦截循环引用
+        OperationSnapshot batchMove1 = snap(33L, "b-mv-bc", OperationType.MOVE, 7L, SnapshotStatus.COMMITTED, now,
+            state(VirtualNodeType.DIR, 9L, "dirC", "/dirD/sub/dirC", VirtualNodeStatus.ACTIVE),
+            state(VirtualNodeType.DIR, 0L, "dirC", "/dirC", VirtualNodeStatus.ACTIVE));
+        OperationSnapshot batchMove2 = snap(34L, "b-mv-bc", OperationType.MOVE, 8L, SnapshotStatus.COMMITTED, now,
+            state(VirtualNodeType.DIR, 0L, "dirD", "/dirD", VirtualNodeStatus.ACTIVE),
+            state(VirtualNodeType.DIR, 0L, "dirD", "/dirD", VirtualNodeStatus.ACTIVE));
+        VirtualNode dirC = node(7L, VirtualNodeType.DIR, 0L, "dirC", "/dirC", VirtualNodeStatus.ACTIVE);
+        VirtualNode dirD = node(8L, VirtualNodeType.DIR, 0L, "dirD", "/dirD", VirtualNodeStatus.ACTIVE);
+        VirtualNode subUnderD = node(9L, VirtualNodeType.DIR, 8L, "sub", "/dirD/sub", VirtualNodeStatus.ACTIVE);
+
+        when(operationSnapshotMapper.selectByBatchId("b-mv-bc")).thenReturn(List.of(batchMove1, batchMove2));
+        when(virtualNodeMapper.selectByIds(anyCollection())).thenAnswer(inv -> {
+            java.util.Collection<Long> req = inv.getArgument(0);
+            if (req.contains(7L)) {
+                return List.of(dirC, dirD);
+            }
+            return List.of(subUnderD);
+        });
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection()))
+            .thenReturn(List.of(latest(7L, 33L), latest(8L, 34L)));
+
+        SnapshotBatchDetailResponse batchCycDetail = service.getBatchDetail("b-mv-bc");
+        assertThat(batchCycDetail.rollbackable()).isFalse();
+        assertThat(batchCycDetail.nonRollbackReason()).contains("循环引用");
+
+        // 无冲突且仅命中自身记录时允许回滚
+        OperationSnapshot renOk = snap(35L, "b-ren-ok", OperationType.RENAME, 1L, SnapshotStatus.COMMITTED, now,
+            state(VirtualNodeType.FILE, 10L, "orig.txt", "/p/orig.txt", VirtualNodeStatus.ACTIVE),
+            state(VirtualNodeType.FILE, 10L, "curr.txt", "/p/curr.txt", VirtualNodeStatus.ACTIVE));
+        when(operationSnapshotMapper.selectByBatchId("b-ren-ok")).thenReturn(List.of(renOk));
+        when(virtualNodeMapper.selectByIds(anyCollection())).thenReturn(List.of(renNode));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(1L, 35L)));
+        when(virtualNodeMapper.selectActiveIdParentNameByParentIds(anyCollection()))
+            .thenReturn(List.of(node(1L, VirtualNodeType.FILE, 10L, "orig.txt", "/p/orig.txt", VirtualNodeStatus.ACTIVE)));
+
+        SnapshotBatchDetailResponse okDetail = service.getBatchDetail("b-ren-ok");
+        assertThat(okDetail.rollbackable()).isTrue();
+        assertThat(okDetail.nonRollbackReason()).isNull();
+    }
+
     private OperationSnapshot snap(
         Long id, String batchId, OperationType op, Long nodeId, SnapshotStatus status, Instant time,
         NodeStateSnapshot before, NodeStateSnapshot after

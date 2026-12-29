@@ -28,6 +28,10 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -48,6 +52,21 @@ class OperationSnapshotRollbackIntegrationTest {
      * 集成测试专用前缀
      */
     private static final String TEST_PREFIX = "snap-rb-it-";
+
+    /**
+     * 并发测试等待超时秒数
+     */
+    private static final long CONCURRENCY_TIMEOUT_SECONDS = 15L;
+
+    /**
+     * HTTP 200 状态码常量
+     */
+    private static final int HTTP_OK = 200;
+
+    /**
+     * HTTP 409 状态码常量
+     */
+    private static final int HTTP_CONFLICT = 409;
 
     /**
      * 模拟 MVC 执行器
@@ -274,6 +293,184 @@ class OperationSnapshotRollbackIntegrationTest {
         long oldMover = mkdir(0L, TEST_PREFIX + "old-mv");
         mutateBatch(patch("/api/v1/vfs/move"), Map.of("nodeIds", List.of(oldMover), "targetParentId", rd));
         mockMvc.perform(post("/api/v1/snapshots/" + rdRst + "/rollback")).andExpect(status().isConflict());
+    }
+
+    /**
+     * 验证子节点变更回滚后父目录 {@code RESTORE} 批次恢复可回滚，
+     * 且更早批次在本次还原后逆序回滚将老节点放回目录时仍准确拦截 {@code 409}
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldAllowRestoreRollbackAfterChildChangeRolledBackAndBlockOlderBatchReinsertion() throws Exception {
+        long docs = mkdir(0L, TEST_PREFIX + "chain-docs");
+        long sub = mkdir(docs, "sub");
+        long oldIso = mkdir(docs, "old-iso");
+
+        String b0 = mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(oldIso)));
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(docs)));
+        String b1 = mutateBatch(post("/api/v1/recycle/restore"), Map.of("nodeIds", List.of(docs)));
+
+        String b2 = mutateBatch(patch("/api/v1/vfs/rename"), Map.of("nodeId", sub, "newName", "sub-v2"));
+        mockMvc.perform(get("/api/v1/snapshots/" + b1))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false));
+        mockMvc.perform(post("/api/v1/snapshots/" + b1 + "/rollback")).andExpect(status().isConflict());
+
+        mockMvc.perform(post("/api/v1/snapshots/" + b2 + "/rollback")).andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/snapshots/" + b1))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(true));
+        mockMvc.perform(post("/api/v1/snapshots/" + b1 + "/rollback"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.opType").value("RESTORE"))
+            .andExpect(jsonPath("$.data.cascadedDescendantCount").value(1));
+        assertThat(virtualNodeMapper.selectById(docs).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(virtualNodeMapper.selectById(sub).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+
+        String b3 = mutateBatch(post("/api/v1/recycle/restore"), Map.of("nodeIds", List.of(docs)));
+        mockMvc.perform(post("/api/v1/snapshots/" + b0 + "/rollback")).andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/snapshots/" + b3))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false));
+        mockMvc.perform(post("/api/v1/snapshots/" + b3 + "/rollback")).andExpect(status().isConflict());
+    }
+
+    /**
+     * 验证并发回滚同一批次串行化无死锁（仅一方成功），且 {@code MOVE} 回滚与原父目录并发移动时绝不误回退根目录
+     *
+     * @throws Exception MockMvc 或并发异常
+     */
+    @Test
+    void shouldSerializeConcurrentRollbackAndPreventFalseFallbackDuringParentMove() throws Exception {
+        long target = mkdir(0L, TEST_PREFIX + "conc-ren-old");
+        String renBatch = mutateBatch(patch("/api/v1/vfs/rename"),
+            Map.of("nodeId", target, "newName", TEST_PREFIX + "conc-ren-new"));
+
+        CountDownLatch ready1 = new CountDownLatch(2);
+        CountDownLatch start1 = new CountDownLatch(1);
+        AtomicInteger statusA = new AtomicInteger();
+        AtomicInteger statusB = new AtomicInteger();
+        AtomicReference<Throwable> error1 = new AtomicReference<>();
+
+        Thread rbA = new Thread(
+            () -> runPostConcurrently("/api/v1/snapshots/" + renBatch + "/rollback", null, ready1, start1, statusA, error1),
+            "snap-rb-race-a"
+        );
+        Thread rbB = new Thread(
+            () -> runPostConcurrently("/api/v1/snapshots/" + renBatch + "/rollback", null, ready1, start1, statusB, error1),
+            "snap-rb-race-b"
+        );
+        rbA.start();
+        rbB.start();
+        assertThat(ready1.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        start1.countDown();
+        rbA.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+        rbB.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+
+        assertThat(rbA.isAlive()).isFalse();
+        assertThat(rbB.isAlive()).isFalse();
+        assertThat(error1.get()).isNull();
+        assertThat(List.of(statusA.get(), statusB.get())).containsExactlyInAnyOrder(HTTP_OK, HTTP_CONFLICT);
+        assertThat(virtualNodeMapper.selectById(target).getName()).isEqualTo(TEST_PREFIX + "conc-ren-old");
+        assertThat(operationSnapshotMapper.selectByBatchId(renBatch).get(0).getStatus())
+            .isEqualTo(SnapshotStatus.ROLLED_BACK);
+
+        long work = mkdir(0L, TEST_PREFIX + "conc-work");
+        long archive = mkdir(0L, TEST_PREFIX + "conc-archive");
+        long moving = mkdir(work, "moving");
+        String mvBatch = mutateBatch(patch("/api/v1/vfs/move"),
+            Map.of("nodeIds", List.of(moving), "targetParentId", 0L));
+        String moveWorkBody = objectMapper.writeValueAsString(
+            Map.of("nodeIds", List.of(work), "targetParentId", archive)
+        );
+
+        CountDownLatch ready2 = new CountDownLatch(2);
+        CountDownLatch start2 = new CountDownLatch(1);
+        AtomicInteger rollbackStatus = new AtomicInteger();
+        AtomicInteger moveStatus = new AtomicInteger();
+        AtomicReference<Throwable> error2 = new AtomicReference<>();
+
+        Thread rbMove = new Thread(
+            () -> runPostConcurrently("/api/v1/snapshots/" + mvBatch + "/rollback", null, ready2, start2, rollbackStatus, error2),
+            "snap-rb-mv-race"
+        );
+        Thread moveWork = new Thread(
+            () -> runPatchConcurrently("/api/v1/vfs/move", moveWorkBody, ready2, start2, moveStatus, error2),
+            "snap-parent-mv-race"
+        );
+        rbMove.start();
+        moveWork.start();
+        assertThat(ready2.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        start2.countDown();
+        rbMove.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+        moveWork.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+
+        assertThat(rbMove.isAlive()).isFalse();
+        assertThat(moveWork.isAlive()).isFalse();
+        assertThat(error2.get()).isNull();
+        assertThat(rollbackStatus.get()).isIn(HTTP_OK, HTTP_CONFLICT);
+        assertThat(moveStatus.get()).isIn(HTTP_OK, HTTP_CONFLICT);
+        assertThat(List.of(rollbackStatus.get(), moveStatus.get())).contains(HTTP_OK);
+
+        VirtualNode finalWork = virtualNodeMapper.selectById(work);
+        VirtualNode finalMoving = virtualNodeMapper.selectById(moving);
+        if (rollbackStatus.get() == HTTP_OK) {
+            assertThat(finalMoving.getParentId()).isEqualTo(work);
+            assertThat(finalMoving.getLogicalPath()).isEqualTo(finalWork.getLogicalPath() + "/moving");
+            assertThat(operationSnapshotMapper.selectByBatchId(mvBatch).get(0).getStatus())
+                .isEqualTo(SnapshotStatus.ROLLED_BACK);
+        } else {
+            assertThat(operationSnapshotMapper.selectByBatchId(mvBatch).get(0).getStatus())
+                .isEqualTo(SnapshotStatus.COMMITTED);
+        }
+    }
+
+    private void runPostConcurrently(
+        String url,
+        String body,
+        CountDownLatch ready,
+        CountDownLatch start,
+        AtomicInteger statusHolder,
+        AtomicReference<Throwable> errorHolder
+    ) {
+        ready.countDown();
+        try {
+            if (!start.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                errorHolder.compareAndSet(null, new AssertionError("并发测试发令超时"));
+                return;
+            }
+            MockHttpServletRequestBuilder req = post(url);
+            if (body != null) {
+                req.contentType(MediaType.APPLICATION_JSON).content(body);
+            }
+            statusHolder.set(mockMvc.perform(req).andReturn().getResponse().getStatus());
+        } catch (Throwable ex) {
+            errorHolder.compareAndSet(null, ex);
+        }
+    }
+
+    private void runPatchConcurrently(
+        String url,
+        String body,
+        CountDownLatch ready,
+        CountDownLatch start,
+        AtomicInteger statusHolder,
+        AtomicReference<Throwable> errorHolder
+    ) {
+        ready.countDown();
+        try {
+            if (!start.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                errorHolder.compareAndSet(null, new AssertionError("并发测试发令超时"));
+                return;
+            }
+            statusHolder.set(mockMvc.perform(patch(url)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(body))
+                .andReturn().getResponse().getStatus());
+        } catch (Throwable ex) {
+            errorHolder.compareAndSet(null, ex);
+        }
     }
 
     private long mkdir(long parentId, String name) throws Exception {
