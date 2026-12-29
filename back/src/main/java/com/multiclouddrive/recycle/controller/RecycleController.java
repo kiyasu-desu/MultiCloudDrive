@@ -2,9 +2,12 @@ package com.multiclouddrive.recycle.controller;
 
 import com.multiclouddrive.common.api.ApiResponse;
 import com.multiclouddrive.recycle.dto.RecycleListResponse;
+import com.multiclouddrive.recycle.dto.RecycleRestoreRequest;
+import com.multiclouddrive.recycle.dto.RecycleRestoreResponse;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteRequest;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteResponse;
 import com.multiclouddrive.recycle.service.RecycleQueryService;
+import com.multiclouddrive.recycle.service.RecycleRestoreService;
 import com.multiclouddrive.recycle.service.RecycleSoftDeleteService;
 import com.multiclouddrive.vfs.model.VirtualNodeType;
 import jakarta.validation.Valid;
@@ -35,6 +38,11 @@ public class RecycleController {
     private final RecycleQueryService recycleQueryService;
 
     /**
+     * 虚拟回收站批量还原服务
+     */
+    private final RecycleRestoreService recycleRestoreService;
+
+    /**
      * 浏览虚拟回收站顶层条目列表与全局汇总统计
      *
      * @param keyword   可选名称或删除前路径关键词（忽略大小写包含匹配）
@@ -62,5 +70,16 @@ public class RecycleController {
     @PostMapping("/soft-delete")
     public ApiResponse<RecycleSoftDeleteResponse> softDelete(@Valid @RequestBody RecycleSoftDeleteRequest request) {
         return ApiResponse.ok(recycleSoftDeleteService.softDelete(request));
+    }
+
+    /**
+     * 批量还原一个或多个顶层回收节点，原父目录失效时自动回退根目录 {@code /} 并记录 {@code RESTORE} 快照
+     *
+     * @param request 批量还原请求体
+     * @return 还原批次统计与顶层落地明细
+     */
+    @PostMapping("/restore")
+    public ApiResponse<RecycleRestoreResponse> restore(@Valid @RequestBody RecycleRestoreRequest request) {
+        return ApiResponse.ok(recycleRestoreService.restore(request));
     }
 }

@@ -1,6 +1,10 @@
 package com.multiclouddrive.recycle;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.multiclouddrive.snapshot.entity.OperationSnapshot;
+import com.multiclouddrive.snapshot.mapper.OperationSnapshotMapper;
+import com.multiclouddrive.snapshot.model.OperationType;
+import com.multiclouddrive.snapshot.model.SnapshotStatus;
 import com.multiclouddrive.vfs.entity.VirtualNode;
 import com.multiclouddrive.vfs.mapper.VirtualNodeMapper;
 import com.multiclouddrive.vfs.model.VirtualNodeStatus;
@@ -25,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -46,6 +51,11 @@ class RecycleRestoreIntegrationTest {
      * 软删除接口路径
      */
     private static final String SOFT_DELETE_API = "/api/v1/recycle/soft-delete";
+
+    /**
+     * 回收站还原接口路径
+     */
+    private static final String RESTORE_API = "/api/v1/recycle/restore";
 
     /**
      * VFS 接口基础路径
@@ -75,6 +85,12 @@ class RecycleRestoreIntegrationTest {
      */
     @Autowired
     private VirtualNodeMapper virtualNodeMapper;
+
+    /**
+     * 操作快照表 Mapper
+     */
+    @Autowired
+    private OperationSnapshotMapper snapshotMapper;
 
     /**
      * 用例执行前清理残留测试数据
@@ -142,6 +158,140 @@ class RecycleRestoreIntegrationTest {
         assertThat(restored.getDeletedAt()).isNull();
         assertThat(restored.getUpdatedAt()).isEqualTo(now);
         assertThat(virtualNodeMapper.markRestored(docsId, workId, newPath, now)).isZero();
+    }
+
+    /**
+     * 验证父目录改名后还原目录按实时父路径重算全子树、隔离历史回收文件并记录 {@code RESTORE} 快照
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc 或文件 IO 异常
+     */
+    @Test
+    void shouldRestoreToRenamedOriginalParentCascadePathIsolateOldFileAndPersistSnapshot(
+        @TempDir Path tempDir
+    ) throws Exception {
+        Files.writeString(tempDir.resolve("old.txt"), "old", StandardCharsets.UTF_8);
+        Files.writeString(tempDir.resolve("keep.txt"), "keep", StandardCharsets.UTF_8);
+        Path subDirPath = Files.createDirectories(tempDir.resolve("sub"));
+        Files.writeString(subDirPath.resolve("active.txt"), "active", StandardCharsets.UTF_8);
+
+        long sourceId = createLocalSource(TEST_PREFIX + "ren-src", tempDir);
+        long workId = createDirectory(0L, TEST_PREFIX + "work");
+        long docsId = createDirectory(workId, "docs");
+        scanInto(sourceId, docsId, 3);
+
+        long oldId = findActiveNodeId(docsId, "old.txt");
+        long keepId = findActiveNodeId(docsId, "keep.txt");
+        long subId = findActiveNodeId(docsId, "sub");
+        long activeId = findActiveNodeId(subId, "active.txt");
+        softDelete(List.of(oldId));
+        softDelete(List.of(docsId));
+
+        mockMvc.perform(patch(VFS_API + "/rename")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeId", workId, "newName", TEST_PREFIX + "work-new"))))
+            .andExpect(status().isOk());
+
+        String resp = mockMvc.perform(post(RESTORE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(docsId)))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.restoredCount").value(1))
+            .andExpect(jsonPath("$.data.cascadedDescendantCount").value(3))
+            .andExpect(jsonPath("$.data.fallbackToRootCount").value(0))
+            .andExpect(jsonPath("$.data.items[0].logicalPath").value("/" + TEST_PREFIX + "work-new/docs"))
+            .andExpect(jsonPath("$.data.items[0].fallbackToRoot").value(false))
+            .andReturn().getResponse().getContentAsString();
+        assertThat(resp).doesNotContain("encryptedConfig", "objectKey");
+
+        String basePath = "/" + TEST_PREFIX + "work-new/docs";
+        assertThat(virtualNodeMapper.selectById(docsId).getLogicalPath()).isEqualTo(basePath);
+        assertThat(virtualNodeMapper.selectById(docsId).getOriginalParentId()).isNull();
+        assertThat(virtualNodeMapper.selectById(docsId).getDeletedAt()).isNull();
+        assertThat(virtualNodeMapper.selectById(keepId).getLogicalPath()).isEqualTo(basePath + "/keep.txt");
+        assertThat(virtualNodeMapper.selectById(subId).getLogicalPath()).isEqualTo(basePath + "/sub");
+        assertThat(virtualNodeMapper.selectById(activeId).getLogicalPath()).isEqualTo(basePath + "/sub/active.txt");
+
+        VirtualNode isolatedOld = virtualNodeMapper.selectById(oldId);
+        assertThat(isolatedOld.getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(isolatedOld.getParentId()).isZero();
+
+        String batchId = objectMapper.readTree(resp).path("data").path("batchId").asText();
+        List<OperationSnapshot> snapshots = snapshotMapper.selectByBatchId(batchId);
+        assertThat(snapshots).hasSize(1);
+        assertThat(snapshots.getFirst().getOpType()).isEqualTo(OperationType.RESTORE);
+        assertThat(snapshots.getFirst().getStatus()).isEqualTo(SnapshotStatus.COMMITTED);
+        assertThat(snapshots.getFirst().getAfterState().logicalPath()).isEqualTo(basePath);
+    }
+
+    /**
+     * 验证原父目录失效回退根目录、显式指定目录还原及非顶层回收子项拦截
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc 或文件 IO 异常
+     */
+    @Test
+    void shouldFallbackToRootWhenOriginalParentRecycledAndSupportExplicitTargetDirectory(
+        @TempDir Path tempDir
+    ) throws Exception {
+        Files.writeString(tempDir.resolve("child.txt"), "child", StandardCharsets.UTF_8);
+        long sourceId = createLocalSource(TEST_PREFIX + "fb-src", tempDir);
+        long workId = createDirectory(0L, TEST_PREFIX + "fb-work");
+        long parentId = createDirectory(workId, "parent");
+        long nestedId = createDirectory(parentId, "nested");
+        long destId = createDirectory(0L, TEST_PREFIX + "fb-dest");
+        scanInto(sourceId, parentId, 1);
+
+        long childFileId = findActiveNodeId(parentId, "child.txt");
+        softDelete(List.of(childFileId));
+        softDelete(List.of(parentId));
+
+        mockMvc.perform(post(RESTORE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(nestedId)))))
+            .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post(RESTORE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(childFileId)))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.fallbackToRootCount").value(1))
+            .andExpect(jsonPath("$.data.items[0].parentId").value(0))
+            .andExpect(jsonPath("$.data.items[0].logicalPath").value("/child.txt"))
+            .andExpect(jsonPath("$.data.items[0].fallbackToRoot").value(true));
+
+        softDelete(List.of(childFileId));
+        mockMvc.perform(post(RESTORE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(childFileId), "targetParentId", destId))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.fallbackToRootCount").value(0))
+            .andExpect(jsonPath("$.data.items[0].parentId").value(destId))
+            .andExpect(jsonPath("$.data.items[0].logicalPath").value("/" + TEST_PREFIX + "fb-dest/child.txt"));
+    }
+
+    /**
+     * 验证批次还原遇到重名冲突时整体返回 409 且无脏状态与脏快照
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRollbackAtomicallyOnRestoreNameConflict() throws Exception {
+        long workId = createDirectory(0L, TEST_PREFIX + "conf-work");
+        long okDir = createDirectory(workId, "ok-dir");
+        long dupDir = createDirectory(workId, "dup-dir");
+        softDelete(List.of(okDir, dupDir));
+        createDirectory(workId, "dup-dir");
+
+        mockMvc.perform(post(RESTORE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(okDir, dupDir)))))
+            .andExpect(status().isConflict());
+
+        assertThat(virtualNodeMapper.selectById(okDir).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(virtualNodeMapper.selectById(dupDir).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(snapshotMapper.selectByTargetNodeId(okDir))
+            .allMatch(s -> s.getOpType() != OperationType.RESTORE);
     }
 
     private void softDelete(List<Long> nodeIds) throws Exception {
