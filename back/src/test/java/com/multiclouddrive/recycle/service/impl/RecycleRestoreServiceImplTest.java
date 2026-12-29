@@ -31,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -216,6 +217,51 @@ class RecycleRestoreServiceImplTest {
         when(virtualNodeMapper.selectRecycledSubtreesForUpdate(List.of(60L), 50L)).thenReturn(locked);
         assertError(new RecycleRestoreRequest(List.of(60L), 50L), ErrorCode.BAD_REQUEST);
         verifyNoInteractions(operationSnapshotRecorder);
+    }
+
+    /**
+     * 验证锁后发现漏锁的 {@code RECYCLED} 后代时抛出 {@code 409}，且不执行还原与快照记录
+     */
+    @Test
+    void shouldRejectRestoreWithConflictWhenLockedRecycledDescendantsIncomplete() {
+        VirtualNode docs = recycledDir(1L, 0L, "docs", "/docs", 0L);
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(List.of(1L), null)).thenReturn(List.of(docs));
+        when(virtualNodeMapper.selectRecycledDescendantIds(List.of(1L))).thenReturn(List.of(2L));
+
+        assertError(new RecycleRestoreRequest(List.of(1L), null), ErrorCode.CONFLICT);
+        verify(virtualNodeMapper, never()).markRestored(any(), any(), any(), any());
+        verifyNoInteractions(operationSnapshotRecorder);
+    }
+
+    /**
+     * 验证并发移动导致原父目录或显式目标上级祖先漏锁时抛出 {@code 409}，而非误回退根目录或误报 {@code 404}；
+     * 库中确认已非活跃目录时仍正常回退根目录
+     */
+    @Test
+    void shouldRejectUnlockedActiveAncestorWithConflictAndKeepFallbackForRecycledParent() {
+        VirtualNode file = recycledFile(1L, 0L, "a.txt", "/work/a.txt", 10L);
+        VirtualNode liveParent = activeDir(10L, 0L, "work", "/work");
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(List.of(1L), null)).thenReturn(List.of(file));
+        when(virtualNodeMapper.selectById(10L)).thenReturn(liveParent);
+        assertError(new RecycleRestoreRequest(List.of(1L), null), ErrorCode.CONFLICT);
+
+        VirtualNode explicitTarget = activeDir(20L, 30L, "sub", "/archive/sub");
+        VirtualNode liveGrandParent = activeDir(30L, 0L, "archive", "/archive");
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(List.of(1L), 20L))
+            .thenReturn(List.of(file, explicitTarget));
+        when(virtualNodeMapper.selectById(30L)).thenReturn(liveGrandParent);
+        assertError(new RecycleRestoreRequest(List.of(1L), 20L), ErrorCode.CONFLICT);
+
+        VirtualNode recycledParent = recycledDir(10L, 0L, "work", "/work", 0L);
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(List.of(1L), null)).thenReturn(List.of(file));
+        when(virtualNodeMapper.selectById(10L)).thenReturn(recycledParent);
+        when(virtualNodeMapper.selectActiveNamesByParentId(0L)).thenReturn(List.of());
+        when(virtualNodeMapper.markRestored(eq(1L), eq(0L), eq("/a.txt"), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotRecorder.recordBatch(eq(OperationType.RESTORE), any())).thenReturn("batch-fb-live");
+
+        RecycleRestoreResponse fallback = recycleRestoreService.restore(new RecycleRestoreRequest(List.of(1L), null));
+        assertThat(fallback.fallbackToRootCount()).isEqualTo(1);
+        assertThat(fallback.items().getFirst().parentId()).isZero();
     }
 
     private void assertError(RecycleRestoreRequest req, ErrorCode code) {
