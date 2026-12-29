@@ -22,13 +22,26 @@ paths = [
 ]
 
 [[allowlists]]
-description = "Allow documented placeholder secrets and fixed automated test master keys"
+description = "Allow documented placeholder values in configs and examples"
 regexTarget = "secret"
 regexes = [
   '''^CHANGE_ME_[A-Z0-9_]+$''',
-  '''^MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=$''',
-  '''^ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=$''',
   '''^your_local_password_here$''',
   '''^mcd_dev_change_me$''',
   '''^minioadmin_change_me$''',
+]
+
+[[allowlists]]
+description = "Allow fixed test-only master keys (raw Base64 and decoded) and mock accessKey strictly under back/src/test/"
+condition = "AND"
+paths = [
+  '''^back/src/test/''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=$''',
+  '''^0123456789abcdef0123456789abcdef$''',
+  '''^ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=$''',
+  '''^fedcba9876543210fedcba9876543210$''',
+  '''^AKIA1234567890$''',
 ]
