@@ -3,6 +3,7 @@ import {ref, watch} from 'vue'
 import {useRoute, useRouter} from 'vue-router'
 import {ArrowLeft, Refresh} from '@element-plus/icons-vue'
 import RecycleBinPanel from '@/components/recycle/RecycleBinPanel.vue'
+import SnapshotHistoryPanel from '@/components/recycle/SnapshotHistoryPanel.vue'
 import {parseRecycleSnapshotTab, type RecycleSnapshotTab} from '@/utils/recycleSnapshot'
 
 const route = useRoute()
@@ -10,7 +11,23 @@ const router = useRouter()
 
 const activeTab = ref<RecycleSnapshotTab>(parseRecycleSnapshotTab(route.query.tab))
 const recyclePanelRef = ref<{ refresh: () => Promise<void> } | null>(null)
+const snapshotPanelRef = ref<{ refresh: () => Promise<void> } | null>(null)
+const recycleDirty = ref(false)
 const snapshotsDirty = ref(false)
+
+function syncTabPanel(nextTab: RecycleSnapshotTab) {
+  if (nextTab === 'recycle') {
+    recycleDirty.value = false
+    if (recyclePanelRef.value) {
+      void recyclePanelRef.value.refresh()
+    }
+    return
+  }
+  snapshotsDirty.value = false
+  if (snapshotPanelRef.value) {
+    void snapshotPanelRef.value.refresh()
+  }
+}
 
 function handleTabChange(nextTabName: string | number) {
   const nextTab: RecycleSnapshotTab = nextTabName === 'snapshots' ? 'snapshots' : 'recycle'
@@ -21,19 +38,19 @@ function handleTabChange(nextTabName: string | number) {
       query: {...route.query, tab: nextTab}
     })
   }
-  if (nextTab === 'recycle') {
-    void recyclePanelRef.value?.refresh()
-  }
+  syncTabPanel(nextTab)
 }
 
 function handleRecycleMutated() {
   snapshotsDirty.value = true
 }
 
+function handleSnapshotRolledBack() {
+  recycleDirty.value = true
+}
+
 function handleRefreshActive() {
-  if (activeTab.value === 'recycle') {
-    void recyclePanelRef.value?.refresh()
-  }
+  syncTabPanel(activeTab.value)
 }
 
 function goBackToVfs() {
@@ -46,9 +63,7 @@ watch(
     const parsed = parseRecycleSnapshotTab(rawTab)
     if (parsed !== activeTab.value) {
       activeTab.value = parsed
-      if (parsed === 'recycle') {
-        void recyclePanelRef.value?.refresh()
-      }
+      syncTabPanel(parsed)
     }
   }
 )
@@ -70,7 +85,6 @@ watch(
         <el-button
           native-type="button"
           :icon="Refresh"
-          :disabled="activeTab === 'snapshots'"
           @click="handleRefreshActive"
         >
           刷新当前页
@@ -80,21 +94,27 @@ watch(
 
     <el-card shadow="never">
       <el-tabs :model-value="activeTab" @tab-change="handleTabChange">
-        <el-tab-pane label="虚拟回收站" name="recycle">
+        <el-tab-pane name="recycle" lazy>
+          <template #label>
+            <span class="tab-label">
+              虚拟回收站
+              <span v-if="recycleDirty" class="dirty-dot" aria-hidden="true" />
+            </span>
+          </template>
           <RecycleBinPanel ref="recyclePanelRef" @mutated="handleRecycleMutated" />
         </el-tab-pane>
 
-        <el-tab-pane label="操作快照与回滚" name="snapshots">
-          <el-empty
-            description="操作快照批次筛选、逐节点三态对照与一键回滚列表将在后续切片中接入。"
-          >
-            <el-button type="primary" native-type="button" @click="handleTabChange('recycle')">
-              返回虚拟回收站
-            </el-button>
-          </el-empty>
-          <p v-if="snapshotsDirty" class="dirty-hint" role="status">
-            回收站已产生新的变更记录，快照历史面板接入后将自动同步刷新。
-          </p>
+        <el-tab-pane name="snapshots" lazy>
+          <template #label>
+            <span class="tab-label">
+              操作快照与回滚
+              <span v-if="snapshotsDirty" class="dirty-dot" aria-hidden="true" />
+            </span>
+          </template>
+          <SnapshotHistoryPanel
+            ref="snapshotPanelRef"
+            @rolled-back="handleSnapshotRolledBack"
+          />
         </el-tab-pane>
       </el-tabs>
     </el-card>
@@ -109,10 +129,17 @@ watch(
   gap: 8px;
 }
 
-.dirty-hint {
-  margin: 0;
-  text-align: center;
-  font-size: 0.82rem;
-  color: var(--mcd-text-muted);
+.tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dirty-dot {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  background-color: var(--mcd-accent);
+  flex-shrink: 0;
 }
 </style>
