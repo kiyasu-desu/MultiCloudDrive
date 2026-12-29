@@ -429,4 +429,45 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
         @Param("logicalPath") String logicalPath,
         @Param("updatedAt") Instant updatedAt
     );
+
+    /**
+     * 查询当前虚拟回收站全部顶层条目主键 ID（按主键升序排列）
+     *
+     * @return 顶层回收节点 ID 列表
+     */
+    @Select("SELECT id FROM virtual_node WHERE parent_id = 0 AND status = 'RECYCLED' ORDER BY id")
+    List<Long> selectTopLevelRecycledIds();
+
+    /**
+     * 无锁预发现指定顶层回收节点及其全部 {@code RECYCLED} 后代关联的物理文件对象 ID（按主键升序去重），
+     * 供阶段 1 按全局锁序提前锁定 {@code storage_source} 与 {@code file_object}
+     *
+     * @param rootIds 顶层回收节点 ID 集合（调用方须确保非空）
+     * @return 去重且按主键升序排列的物理文件对象 ID 列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE down_recycled AS ("
+        + "SELECT id, node_type, file_object_id, 0 AS depth, ARRAY[id] AS visited "
+        + "FROM virtual_node WHERE status = 'RECYCLED' AND parent_id = 0 AND id IN "
+        + "<foreach collection='rootIds' item='rootId' open='(' separator=',' close=')'>#{rootId}</foreach> "
+        + "UNION ALL "
+        + "SELECT c.id, c.node_type, c.file_object_id, d.depth + 1, d.visited || c.id "
+        + "FROM virtual_node c INNER JOIN down_recycled d ON c.parent_id = d.id "
+        + "WHERE d.node_type = 'DIR' AND c.status = 'RECYCLED' "
+        + "AND d.depth &lt; 1024 AND NOT (c.id = ANY(d.visited))"
+        + ") "
+        + "SELECT DISTINCT file_object_id FROM down_recycled WHERE file_object_id IS NOT NULL ORDER BY file_object_id"
+        + "</script>")
+    List<Long> selectRecycledSubtreeFileObjectIds(@Param("rootIds") Collection<Long> rootIds);
+
+    /**
+     * 将处于 {@code RECYCLED} 状态的虚拟节点标记为终态 {@code PURGED} 并解绑物理文件对象引用
+     *
+     * @param id        虚拟节点主键 ID
+     * @param updatedAt 更新时间
+     * @return 受影响行数（非回收态或不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE virtual_node SET status = 'PURGED', file_object_id = NULL, updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND status = 'RECYCLED'")
+    int markPurged(@Param("id") Long id, @Param("updatedAt") Instant updatedAt);
 }

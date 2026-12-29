@@ -2,10 +2,13 @@ package com.multiclouddrive.recycle.controller;
 
 import com.multiclouddrive.common.api.ApiResponse;
 import com.multiclouddrive.recycle.dto.RecycleListResponse;
+import com.multiclouddrive.recycle.dto.RecyclePurgeRequest;
+import com.multiclouddrive.recycle.dto.RecyclePurgeResponse;
 import com.multiclouddrive.recycle.dto.RecycleRestoreRequest;
 import com.multiclouddrive.recycle.dto.RecycleRestoreResponse;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteRequest;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteResponse;
+import com.multiclouddrive.recycle.service.RecyclePurgeService;
 import com.multiclouddrive.recycle.service.RecycleQueryService;
 import com.multiclouddrive.recycle.service.RecycleRestoreService;
 import com.multiclouddrive.recycle.service.RecycleSoftDeleteService;
@@ -41,6 +44,11 @@ public class RecycleController {
      * 虚拟回收站批量还原服务
      */
     private final RecycleRestoreService recycleRestoreService;
+
+    /**
+     * 虚拟回收站彻底物理销毁与清空服务
+     */
+    private final RecyclePurgeService recyclePurgeService;
 
     /**
      * 浏览虚拟回收站顶层条目列表与全局汇总统计
@@ -81,5 +89,26 @@ public class RecycleController {
     @PostMapping("/restore")
     public ApiResponse<RecycleRestoreResponse> restore(@Valid @RequestBody RecycleRestoreRequest request) {
         return ApiResponse.ok(recycleRestoreService.restore(request));
+    }
+
+    /**
+     * 对指定顶层回收节点执行三阶段彻底物理销毁（强制 {@code nodeIds} 非空，1～200 项）
+     *
+     * @param request 彻底销毁请求体
+     * @return 销毁节点数、删盘文件数、回退字节数与延期删盘告警数
+     */
+    @PostMapping("/purge")
+    public ApiResponse<RecyclePurgeResponse> purge(@Valid @RequestBody RecyclePurgeRequest request) {
+        return ApiResponse.ok(recyclePurgeService.purge(request));
+    }
+
+    /**
+     * 一键清空虚拟回收站全部顶层条目（回收站为空时幂等返回全零统计）
+     *
+     * @return 销毁统计结果
+     */
+    @PostMapping("/empty")
+    public ApiResponse<RecyclePurgeResponse> emptyRecycleBin() {
+        return ApiResponse.ok(recyclePurgeService.emptyRecycleBin());
     }
 }

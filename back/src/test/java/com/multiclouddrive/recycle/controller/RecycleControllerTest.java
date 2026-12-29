@@ -5,11 +5,14 @@ import com.multiclouddrive.common.exception.BusinessException;
 import com.multiclouddrive.common.exception.GlobalExceptionHandler;
 import com.multiclouddrive.recycle.dto.RecycleItemResponse;
 import com.multiclouddrive.recycle.dto.RecycleListResponse;
+import com.multiclouddrive.recycle.dto.RecyclePurgeRequest;
+import com.multiclouddrive.recycle.dto.RecyclePurgeResponse;
 import com.multiclouddrive.recycle.dto.RecycleRestoreRequest;
 import com.multiclouddrive.recycle.dto.RecycleRestoreResponse;
 import com.multiclouddrive.recycle.dto.RecycleRestoreResponse.RestoredItem;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteRequest;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteResponse;
+import com.multiclouddrive.recycle.service.RecyclePurgeService;
 import com.multiclouddrive.recycle.service.RecycleQueryService;
 import com.multiclouddrive.recycle.service.RecycleRestoreService;
 import com.multiclouddrive.recycle.service.RecycleSoftDeleteService;
@@ -67,6 +70,12 @@ class RecycleControllerTest {
      */
     @MockitoBean
     private RecycleRestoreService recycleRestoreService;
+
+    /**
+     * 模拟的彻底物理销毁与清空服务
+     */
+    @MockitoBean
+    private RecyclePurgeService recyclePurgeService;
 
     /**
      * 验证批量软删除接口正常路由、响应字段序列化且不含敏感字段
@@ -273,5 +282,71 @@ class RecycleControllerTest {
                 .content("{\"nodeIds\":[88]}"))
             .andExpect(status().isConflict())
             .andExpect(jsonPath("$.code").value(409));
+    }
+
+    /**
+     * 验证彻底销毁与清空回收站接口正常路由且响应脱敏
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRoutePurgeAndEmptyEndpointsWithoutSensitiveFields() throws Exception {
+        when(recyclePurgeService.purge(any(RecyclePurgeRequest.class)))
+            .thenReturn(new RecyclePurgeResponse(4, 2, 1024L, 1));
+        when(recyclePurgeService.emptyRecycleBin()).thenReturn(RecyclePurgeResponse.empty());
+
+        mockMvc.perform(post("/api/v1/recycle/purge")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[10,20]}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.purgedNodeCount").value(4))
+            .andExpect(jsonPath("$.data.deletedPhysicalFileCount").value(2))
+            .andExpect(jsonPath("$.data.reclaimedBytes").value(1024))
+            .andExpect(jsonPath("$.data.deferredPhysicalDeleteCount").value(1))
+            .andExpect(jsonPath("$.data.encryptedConfig").doesNotExist())
+            .andExpect(jsonPath("$.data.objectKey").doesNotExist());
+
+        mockMvc.perform(post("/api/v1/recycle/empty"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.purgedNodeCount").value(0));
+
+        verify(recyclePurgeService).purge(eq(new RecyclePurgeRequest(List.of(10L, 20L))));
+        verify(recyclePurgeService).emptyRecycleBin();
+    }
+
+    /**
+     * 验证彻底销毁接口拦截空数组/超限/非法 ID 并映射 404/409/503 异常
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRejectInvalidPurgePayloadsAndMapBusinessExceptions() throws Exception {
+        String oversizedIds = LongStream.rangeClosed(1L, RecyclePurgeRequest.MAX_BATCH_PURGE_SIZE + 1L)
+            .mapToObj(String::valueOf)
+            .collect(Collectors.joining(","));
+        for (String payload : List.of("{}", "{\"nodeIds\":[]}", "{\"nodeIds\":[0]}", "{\"nodeIds\":[" + oversizedIds + "]}")) {
+            mockMvc.perform(post("/api/v1/recycle/purge")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(payload))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400));
+        }
+        verifyNoInteractions(recyclePurgeService);
+
+        when(recyclePurgeService.purge(eq(new RecyclePurgeRequest(List.of(91L)))))
+            .thenThrow(new BusinessException(ErrorCode.NOT_FOUND, "不存在"));
+        when(recyclePurgeService.purge(eq(new RecyclePurgeRequest(List.of(92L)))))
+            .thenThrow(new BusinessException(ErrorCode.CONFLICT, "存储源已停用"));
+        when(recyclePurgeService.purge(eq(new RecyclePurgeRequest(List.of(93L)))))
+            .thenThrow(new BusinessException(ErrorCode.STORAGE_UNAVAILABLE, "存储源离线"));
+
+        mockMvc.perform(post("/api/v1/recycle/purge").contentType(MediaType.APPLICATION_JSON).content("{\"nodeIds\":[91]}"))
+            .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value(404));
+        mockMvc.perform(post("/api/v1/recycle/purge").contentType(MediaType.APPLICATION_JSON).content("{\"nodeIds\":[92]}"))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value(409));
+        mockMvc.perform(post("/api/v1/recycle/purge").contentType(MediaType.APPLICATION_JSON).content("{\"nodeIds\":[93]}"))
+            .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value(503));
     }
 }
