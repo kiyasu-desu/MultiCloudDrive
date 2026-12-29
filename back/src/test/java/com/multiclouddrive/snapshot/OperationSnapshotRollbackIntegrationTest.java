@@ -168,8 +168,7 @@ class OperationSnapshotRollbackIntegrationTest {
         long mvDir = mkdir(mvParent, TEST_PREFIX + "mv-dir");
         long mvChild = mkdir(mvDir, "leaf");
         String mvBatch = mutateBatch(patch("/api/v1/vfs/move"), Map.of("nodeIds", List.of(mvDir), "targetParentId", p2));
-        String delBatch = mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(mvParent)));
-        mockMvc.perform(post("/api/v1/snapshots/" + delBatch + "/rollback")).andExpect(status().isBadRequest());
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(mvParent)));
         long rootDup = mkdir(0L, TEST_PREFIX + "mv-dir");
         mockMvc.perform(post("/api/v1/snapshots/" + mvBatch + "/rollback")).andExpect(status().isConflict());
         assertThat(operationSnapshotMapper.selectByBatchId(mvBatch).get(0).getStatus()).isEqualTo(SnapshotStatus.COMMITTED);
