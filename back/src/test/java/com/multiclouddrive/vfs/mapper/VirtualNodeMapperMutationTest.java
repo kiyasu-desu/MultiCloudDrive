@@ -145,12 +145,87 @@ class VirtualNodeMapperMutationTest {
         assertThat(virtualNodeMapper.selectById(recycled.getId()).getLogicalPath()).isEqualTo("/" + TEST_PREFIX + "rec");
     }
 
+    /**
+     * 验证软删除标记仅作用于 {@code ACTIVE} 节点，顶层节点挂入回收站根目录且后代保留原父节点 ID
+     */
+    @Test
+    void shouldMarkOnlyActiveNodesRecycledAndPreserveOriginalParent() {
+        Instant oldDeletedAt = Instant.parse("2026-12-28T08:00:00Z");
+        Instant deleteTime = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        VirtualNode parent = insertNode(
+            0L, VirtualNodeType.DIR, TEST_PREFIX + "rec-parent", "/" + TEST_PREFIX + "rec-parent",
+            VirtualNodeStatus.ACTIVE
+        );
+        VirtualNode topDir = insertNode(
+            parent.getId(), VirtualNodeType.DIR, "docs", parent.getLogicalPath() + "/docs",
+            VirtualNodeStatus.ACTIVE
+        );
+        VirtualNode subDir = insertNode(
+            topDir.getId(), VirtualNodeType.DIR, "sub", topDir.getLogicalPath() + "/sub",
+            VirtualNodeStatus.ACTIVE
+        );
+        VirtualNode alreadyRecycled = insertNode(
+            0L, VirtualNodeType.DIR, "old-rec", parent.getLogicalPath() + "/old-rec",
+            VirtualNodeStatus.RECYCLED, parent.getId(), oldDeletedAt
+        );
+        VirtualNode alreadyPurged = insertNode(
+            0L, VirtualNodeType.DIR, "old-purged", parent.getLogicalPath() + "/old-purged",
+            VirtualNodeStatus.PURGED, parent.getId(), oldDeletedAt
+        );
+
+        int topAffected = virtualNodeMapper.markRecycled(topDir.getId(), 0L, parent.getId(), deleteTime, deleteTime);
+        assertThat(topAffected).isEqualTo(1);
+        VirtualNode reloadedTop = virtualNodeMapper.selectById(topDir.getId());
+        assertThat(reloadedTop.getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(reloadedTop.getParentId()).isZero();
+        assertThat(reloadedTop.getOriginalParentId()).isEqualTo(parent.getId());
+        assertThat(reloadedTop.getDeletedAt()).isEqualTo(deleteTime);
+        assertThat(reloadedTop.getUpdatedAt()).isEqualTo(deleteTime);
+        assertThat(reloadedTop.getLogicalPath()).isEqualTo(parent.getLogicalPath() + "/docs");
+
+        int subAffected = virtualNodeMapper.markRecycled(
+            subDir.getId(), topDir.getId(), topDir.getId(), deleteTime, deleteTime
+        );
+        assertThat(subAffected).isEqualTo(1);
+        VirtualNode reloadedSub = virtualNodeMapper.selectById(subDir.getId());
+        assertThat(reloadedSub.getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(reloadedSub.getParentId()).isEqualTo(topDir.getId());
+        assertThat(reloadedSub.getOriginalParentId()).isEqualTo(topDir.getId());
+        assertThat(reloadedSub.getDeletedAt()).isEqualTo(deleteTime);
+        assertThat(reloadedSub.getUpdatedAt()).isEqualTo(deleteTime);
+        assertThat(reloadedSub.getLogicalPath()).isEqualTo(topDir.getLogicalPath() + "/sub");
+
+        assertThat(virtualNodeMapper.markRecycled(alreadyRecycled.getId(), 0L, 999L, deleteTime, deleteTime)).isZero();
+        VirtualNode reloadedRecycled = virtualNodeMapper.selectById(alreadyRecycled.getId());
+        assertThat(reloadedRecycled.getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(reloadedRecycled.getOriginalParentId()).isEqualTo(parent.getId());
+        assertThat(reloadedRecycled.getDeletedAt()).isEqualTo(oldDeletedAt);
+
+        assertThat(virtualNodeMapper.markRecycled(alreadyPurged.getId(), 0L, 999L, deleteTime, deleteTime)).isZero();
+        VirtualNode reloadedPurged = virtualNodeMapper.selectById(alreadyPurged.getId());
+        assertThat(reloadedPurged.getStatus()).isEqualTo(VirtualNodeStatus.PURGED);
+        assertThat(reloadedPurged.getOriginalParentId()).isEqualTo(parent.getId());
+        assertThat(reloadedPurged.getDeletedAt()).isEqualTo(oldDeletedAt);
+    }
+
     private VirtualNode insertNode(
         long parentId,
         VirtualNodeType nodeType,
         String name,
         String logicalPath,
         VirtualNodeStatus status
+    ) {
+        return insertNode(parentId, nodeType, name, logicalPath, status, null, null);
+    }
+
+    private VirtualNode insertNode(
+        long parentId,
+        VirtualNodeType nodeType,
+        String name,
+        String logicalPath,
+        VirtualNodeStatus status,
+        Long originalParentId,
+        Instant deletedAt
     ) {
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         VirtualNode node = new VirtualNode();
@@ -160,6 +235,8 @@ class VirtualNodeMapperMutationTest {
         node.setLogicalPath(logicalPath);
         node.setFileObjectId(null);
         node.setStatus(status);
+        node.setOriginalParentId(originalParentId);
+        node.setDeletedAt(deletedAt);
         node.setCreatedAt(now);
         node.setUpdatedAt(now);
         virtualNodeMapper.insert(node);
