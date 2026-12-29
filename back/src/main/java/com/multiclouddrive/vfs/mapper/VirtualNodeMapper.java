@@ -528,6 +528,19 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
     List<Long> selectRecycledDescendantIds(@Param("rootIds") Collection<Long> rootIds);
 
     /**
+     * 批量查询指定父目录集合下全部 {@code ACTIVE} 子节点的主键、父节点 ID 与名称（供回滚重名预判复用）
+     *
+     * @param parentIds 父目录节点 ID 集合（调用方须确保非空）
+     * @return 仅包含 {@code id}、{@code parentId} 与 {@code name} 的活跃子节点列表
+     */
+    @Select("<script>"
+        + "SELECT id, parent_id, name FROM virtual_node "
+        + "WHERE status = 'ACTIVE' AND parent_id IN "
+        + "<foreach collection='parentIds' item='pid' open='(' separator=',' close=')'>#{pid}</foreach>"
+        + "</script>")
+    List<VirtualNode> selectActiveIdParentNameByParentIds(@Param("parentIds") Collection<Long> parentIds);
+
+    /**
      * 将处于 {@code RECYCLED} 状态的虚拟节点标记为终态 {@code PURGED} 并解绑物理文件对象引用
      *
      * @param id        虚拟节点主键 ID
