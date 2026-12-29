@@ -5,6 +5,7 @@ import {
   Delete,
   Document,
   Folder,
+  FolderOpened,
   Headset,
   Picture,
   Refresh,
@@ -21,10 +22,12 @@ import {
   restoreRecycleNodes,
   type RecycleItemResponse,
   type RecycleListResponse,
+  type RecycleRestoreResponse,
   type RecycleSortField,
   type RecycleSortOrder
 } from '@/api/recycle'
 import type {VirtualNodeType} from '@/api/vfs'
+import RecycleRestoreTargetDialog from './RecycleRestoreTargetDialog.vue'
 import {
   formatPurgeMessage,
   formatRecycleDirectoryStats,
@@ -80,6 +83,9 @@ const selectedItems = ref<RecycleItemResponse[]>([])
 
 const restoringIdMap = reactive<Record<number, boolean>>({})
 const batchRestoring = ref(false)
+
+const restoreTargetVisible = ref(false)
+const restoreTargetItems = ref<RecycleItemResponse[]>([])
 
 const purgeVisible = ref(false)
 const purgeMode = ref<'selected' | 'empty'>('selected')
@@ -225,6 +231,28 @@ async function handleRestoreDefault(itemsToRestore: RecycleItemResponse[]) {
       batchRestoring.value = false
     }
   }
+}
+
+function openRestoreTargetDialog(itemsToRestore: RecycleItemResponse[]) {
+  if (itemsToRestore.length === 0) return
+  if (itemsToRestore.length > MAX_RECYCLE_BATCH_SIZE) {
+    ElMessage.warning(`单次最多还原 ${MAX_RECYCLE_BATCH_SIZE} 项`)
+    return
+  }
+  restoreTargetItems.value = [...itemsToRestore]
+  restoreTargetVisible.value = true
+}
+
+async function handleRestoredToTarget(result: RecycleRestoreResponse) {
+  const message = formatRestoreMessage(result)
+  if (result.fallbackToRootCount > 0) {
+    ElMessage.warning(message)
+  } else {
+    ElMessage.success(message)
+  }
+  emit('mutated')
+  clearSelection()
+  await loadRecycleBin()
 }
 
 function openPurgeDialog(itemsToPurge: RecycleItemResponse[]) {
@@ -409,6 +437,17 @@ defineExpose({
         <el-button
           native-type="button"
           size="small"
+          type="primary"
+          plain
+          :icon="FolderOpened"
+          :disabled="batchRestoring || purgeSubmitting"
+          @click="openRestoreTargetDialog(selectedItems)"
+        >
+          还原到指定目录
+        </el-button>
+        <el-button
+          native-type="button"
+          size="small"
           type="danger"
           plain
           :icon="Delete"
@@ -540,7 +579,7 @@ defineExpose({
           </template>
         </el-table-column>
 
-        <el-table-column label="操作" width="180" fixed="right">
+        <el-table-column label="操作" width="270" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
               <el-button
@@ -553,6 +592,17 @@ defineExpose({
                 @click="handleRestoreDefault([row])"
               >
                 还原
+              </el-button>
+              <el-button
+                link
+                type="primary"
+                native-type="button"
+                :icon="FolderOpened"
+                :disabled="Boolean(restoringIdMap[row.id]) || batchRestoring || purgeSubmitting"
+                :aria-label="`指定目录还原 ${row.name}`"
+                @click="openRestoreTargetDialog([row])"
+              >
+                指定目录
               </el-button>
               <el-button
                 link
@@ -650,6 +700,12 @@ defineExpose({
         </div>
       </template>
     </el-dialog>
+
+    <RecycleRestoreTargetDialog
+      v-model="restoreTargetVisible"
+      :items="restoreTargetItems"
+      @restored="handleRestoredToTarget"
+    />
   </div>
 </template>
 
