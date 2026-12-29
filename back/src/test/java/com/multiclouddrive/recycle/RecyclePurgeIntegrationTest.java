@@ -6,6 +6,7 @@ import com.multiclouddrive.vfs.entity.VirtualNode;
 import com.multiclouddrive.vfs.mapper.FileObjectMapper;
 import com.multiclouddrive.vfs.mapper.VirtualNodeMapper;
 import com.multiclouddrive.vfs.model.VirtualNodeStatus;
+import com.multiclouddrive.vfs.model.VirtualNodeType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,6 +49,16 @@ class RecyclePurgeIntegrationTest {
      * 软删除 REST 接口路径
      */
     private static final String SOFT_DELETE_API = "/api/v1/recycle/soft-delete";
+
+    /**
+     * 彻底物理销毁 REST 接口路径
+     */
+    private static final String PURGE_API = "/api/v1/recycle/purge";
+
+    /**
+     * 清空回收站 REST 接口路径
+     */
+    private static final String EMPTY_API = "/api/v1/recycle/empty";
 
     /**
      * 模拟 MVC 请求执行器
@@ -147,6 +158,133 @@ class RecyclePurgeIntegrationTest {
         assertThat(storageSourceMapper.selectById(sourceId).getUsedBytes()).isEqualTo(30L);
         assertThat(storageSourceMapper.decrementUsedBytes(sourceId, 100L, now)).isEqualTo(1);
         assertThat(storageSourceMapper.selectById(sourceId).getUsedBytes()).isZero();
+    }
+
+    /**
+     * 验证彻底销毁真实删除归零物理文件、保留共享引用文件与历史隔离文件并精确回退容量
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc 或文件 IO 异常
+     */
+    @Test
+    void shouldPurgeDirectoryDeleteZeroRefPhysicalFilesKeepSharedRefAndReclaimBytes(
+        @TempDir Path tempDir
+    ) throws Exception {
+        Path soloPath = Files.writeString(tempDir.resolve("solo.txt"), "s".repeat(15), StandardCharsets.UTF_8);
+        Path subDir = Files.createDirectories(tempDir.resolve("sub"));
+        Path innerPath = Files.writeString(subDir.resolve("inner.txt"), "i".repeat(25), StandardCharsets.UTF_8);
+        Path sharedPath = Files.writeString(tempDir.resolve("shared.txt"), "h".repeat(30), StandardCharsets.UTF_8);
+        Path oldPath = Files.writeString(tempDir.resolve("old.txt"), "o".repeat(10), StandardCharsets.UTF_8);
+
+        long sourceId = createLocalSource(TEST_PREFIX + "disk-src", tempDir);
+        long rootId = createDirectory(0L, TEST_PREFIX + "root");
+        long docsId = createDirectory(rootId, "docs");
+        long emptyDirId = createDirectory(rootId, "empty-dir");
+        scanInto(sourceId, docsId, 4);
+
+        long soloNodeId = findActiveNodeId(docsId, "solo.txt");
+        long innerNodeId = findActiveNodeId(findActiveNodeId(docsId, "sub"), "inner.txt");
+        long sharedNodeId = findActiveNodeId(docsId, "shared.txt");
+        long oldNodeId = findActiveNodeId(docsId, "old.txt");
+
+        long soloFoId = virtualNodeMapper.selectById(soloNodeId).getFileObjectId();
+        long innerFoId = virtualNodeMapper.selectById(innerNodeId).getFileObjectId();
+        long sharedFoId = virtualNodeMapper.selectById(sharedNodeId).getFileObjectId();
+        long sharedCopyId = insertSharedCopy(rootId, "shared-copy.txt", "/" + TEST_PREFIX + "root/shared-copy.txt", sharedFoId);
+        jdbcTemplate.update("UPDATE file_object SET ref_count = 2 WHERE id = ?", sharedFoId);
+
+        softDelete(List.of(oldNodeId));
+        softDelete(List.of(docsId, emptyDirId));
+        jdbcTemplate.update("UPDATE storage_source SET used_bytes = 80 WHERE id = ?", sourceId);
+        long usedBefore = storageSourceMapper.selectById(sourceId).getUsedBytes();
+
+        String resp = mockMvc.perform(post(PURGE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(docsId, emptyDirId)))))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.purgedNodeCount").value(6))
+            .andExpect(jsonPath("$.data.deletedPhysicalFileCount").value(2))
+            .andExpect(jsonPath("$.data.reclaimedBytes").value(40))
+            .andExpect(jsonPath("$.data.deferredPhysicalDeleteCount").value(0))
+            .andReturn().getResponse().getContentAsString();
+        assertThat(resp).doesNotContain("encryptedConfig", "objectKey");
+
+        assertThat(Files.exists(soloPath)).isFalse();
+        assertThat(Files.exists(innerPath)).isFalse();
+        assertThat(fileObjectMapper.selectById(soloFoId)).isNull();
+        assertThat(fileObjectMapper.selectById(innerFoId)).isNull();
+
+        assertThat(Files.exists(sharedPath)).isTrue();
+        assertThat(fileObjectMapper.selectById(sharedFoId).getRefCount()).isEqualTo(1);
+        assertThat(virtualNodeMapper.selectById(sharedCopyId).getStatus()).isEqualTo(VirtualNodeStatus.ACTIVE);
+
+        assertThat(Files.exists(oldPath)).isTrue();
+        assertThat(virtualNodeMapper.selectById(oldNodeId).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+        assertThat(virtualNodeMapper.selectById(oldNodeId).getParentId()).isZero();
+        assertThat(storageSourceMapper.selectById(sourceId).getUsedBytes()).isEqualTo(usedBefore - 40L);
+    }
+
+    /**
+     * 验证归零销毁拦截 {@code OFFLINE}/{@code DISABLED} 存储源，并验证清空回收站幂等删盘
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc 或文件 IO 异常
+     */
+    @Test
+    void shouldEmptyRecycleBinIdempotentlyAndRejectOfflineOrDisabledSourceOnZeroRefPurge(
+        @TempDir Path tempDir
+    ) throws Exception {
+        Path targetPath = Files.writeString(tempDir.resolve("target.txt"), "t".repeat(12), StandardCharsets.UTF_8);
+        long sourceId = createLocalSource(TEST_PREFIX + "empty-src", tempDir);
+        long rootId = createDirectory(0L, TEST_PREFIX + "empty-root");
+        scanInto(sourceId, rootId, 1);
+        long targetNodeId = findActiveNodeId(rootId, "target.txt");
+        softDelete(List.of(targetNodeId));
+
+        jdbcTemplate.update("UPDATE storage_source SET health_status = 'OFFLINE' WHERE id = ?", sourceId);
+        mockMvc.perform(post(PURGE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(targetNodeId)))))
+            .andExpect(status().isServiceUnavailable());
+        assertThat(Files.exists(targetPath)).isTrue();
+        assertThat(virtualNodeMapper.selectById(targetNodeId).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+
+        jdbcTemplate.update("UPDATE storage_source SET health_status = 'DISABLED' WHERE id = ?", sourceId);
+        mockMvc.perform(post(PURGE_API)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(targetNodeId)))))
+            .andExpect(status().isConflict());
+        assertThat(Files.exists(targetPath)).isTrue();
+
+        jdbcTemplate.update("UPDATE storage_source SET health_status = 'ONLINE' WHERE id = ?", sourceId);
+        mockMvc.perform(post(EMPTY_API))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.deletedPhysicalFileCount").value(1))
+            .andExpect(jsonPath("$.data.reclaimedBytes").value(12))
+            .andExpect(jsonPath("$.data.deferredPhysicalDeleteCount").value(0));
+        assertThat(Files.exists(targetPath)).isFalse();
+
+        mockMvc.perform(post(EMPTY_API))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.purgedNodeCount").value(0))
+            .andExpect(jsonPath("$.data.deletedPhysicalFileCount").value(0))
+            .andExpect(jsonPath("$.data.reclaimedBytes").value(0))
+            .andExpect(jsonPath("$.data.deferredPhysicalDeleteCount").value(0));
+    }
+
+    private long insertSharedCopy(long parentId, String name, String path, long fileObjectId) {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        VirtualNode copy = new VirtualNode();
+        copy.setParentId(parentId);
+        copy.setNodeType(VirtualNodeType.FILE);
+        copy.setName(name);
+        copy.setLogicalPath(path);
+        copy.setFileObjectId(fileObjectId);
+        copy.setStatus(VirtualNodeStatus.ACTIVE);
+        copy.setCreatedAt(now);
+        copy.setUpdatedAt(now);
+        virtualNodeMapper.insert(copy);
+        return copy.getId();
     }
 
     private void softDelete(List<Long> nodeIds) throws Exception {
