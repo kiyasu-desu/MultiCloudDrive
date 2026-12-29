@@ -4,6 +4,7 @@ import {useRoute, useRouter} from 'vue-router'
 import {ElMessage} from 'element-plus'
 import {
   ArrowLeft,
+  Delete,
   Document,
   Download,
   EditPen,
@@ -22,6 +23,11 @@ import {
 } from '@element-plus/icons-vue'
 import {ApiError} from '@/api/http'
 import {
+  MAX_RECYCLE_BATCH_SIZE,
+  softDeleteNodes,
+  type RecycleSoftDeleteResponse
+} from '@/api/recycle'
+import {
   createVfsDirectory,
   listVfsChildren,
   renameVfsNode,
@@ -35,6 +41,7 @@ import {
 import VfsMoveDialog from '@/components/vfs/VfsMoveDialog.vue'
 import VfsPreviewDialog from '@/components/vfs/VfsPreviewDialog.vue'
 import VfsUploadDialog from '@/components/vfs/VfsUploadDialog.vue'
+import {formatSoftDeleteMessage} from '@/utils/recycleSnapshot'
 import {
   HEALTH_STATUS_META,
   formatBytes,
@@ -99,6 +106,13 @@ const renameSubmitting = ref(false)
 const moveVisible = ref(false)
 const movingNodes = ref<VfsNodeResponse[]>([])
 
+const DELETE_PREVIEW_LIMIT = 6
+
+const deleteVisible = ref(false)
+const deletingNodes = ref<VfsNodeResponse[]>([])
+const deleteError = ref('')
+const deleteSubmitting = ref(false)
+
 const uploadVisible = ref(false)
 
 const previewVisible = ref(false)
@@ -106,6 +120,16 @@ const previewNode = ref<VfsNodeResponse | null>(null)
 
 let loadSeq = 0
 let searchDebounceTimer: number | null = null
+
+const deletingDirCount = computed(
+  () => deletingNodes.value.filter((item) => item.nodeType === 'DIR').length
+)
+
+const deletingPreviewNodes = computed(() => deletingNodes.value.slice(0, DELETE_PREVIEW_LIMIT))
+
+const deletingOverflowCount = computed(() =>
+  Math.max(0, deletingNodes.value.length - DELETE_PREVIEW_LIMIT)
+)
 
 const hasActiveFilters = computed(
   () =>
@@ -353,6 +377,41 @@ function handleMoved(result: VfsMutationResponse) {
   void loadChildren()
 }
 
+function openSoftDeleteDialog(nodes: VfsNodeResponse[]) {
+  if (nodes.length === 0) return
+  if (nodes.length > MAX_RECYCLE_BATCH_SIZE) {
+    ElMessage.warning(`单次最多移入回收站 ${MAX_RECYCLE_BATCH_SIZE} 项`)
+    return
+  }
+  deletingNodes.value = [...nodes]
+  deleteError.value = ''
+  deleteVisible.value = true
+}
+
+function handleDeleteVisibleChange(nextVisible: boolean) {
+  if (!nextVisible && deleteSubmitting.value) return
+  deleteVisible.value = nextVisible
+}
+
+async function handleSubmitSoftDelete() {
+  if (deleteSubmitting.value || deletingNodes.value.length === 0) return
+  deleteSubmitting.value = true
+  deleteError.value = ''
+  try {
+    const result: RecycleSoftDeleteResponse = await softDeleteNodes({
+      nodeIds: deletingNodes.value.map((node) => node.id)
+    })
+    ElMessage.success(formatSoftDeleteMessage(result))
+    deleteVisible.value = false
+    clearSelection()
+    await loadChildren()
+  } catch (err) {
+    deleteError.value = err instanceof Error ? err.message : '移入回收站失败，请重试'
+  } finally {
+    deleteSubmitting.value = false
+  }
+}
+
 function handleDownload(row: VfsNodeResponse) {
   if (isDownloadDisabled(row)) return
   triggerFileDownload(row.id, row.name)
@@ -418,6 +477,16 @@ onBeforeUnmount(() => {
           @click="openMoveDialogForNodes(selectedNodes)"
         >
           批量移动
+        </el-button>
+        <el-button
+          native-type="button"
+          type="danger"
+          plain
+          :icon="Delete"
+          :disabled="selectedNodes.length === 0"
+          @click="openSoftDeleteDialog(selectedNodes)"
+        >
+          移入回收站
         </el-button>
         <el-button
           native-type="button"
@@ -530,6 +599,16 @@ onBeforeUnmount(() => {
             @click="openMoveDialogForNodes(selectedNodes)"
           >
             移动到…
+          </el-button>
+          <el-button
+            native-type="button"
+            size="small"
+            type="danger"
+            plain
+            :icon="Delete"
+            @click="openSoftDeleteDialog(selectedNodes)"
+          >
+            移入回收站
           </el-button>
           <el-button native-type="button" size="small" link @click="clearSelection">
             取消选择
@@ -681,7 +760,7 @@ onBeforeUnmount(() => {
             </template>
           </el-table-column>
 
-          <el-table-column label="操作" width="265" fixed="right">
+          <el-table-column label="操作" width="330" fixed="right">
             <template #default="{ row }">
               <div class="row-actions">
                 <el-button
@@ -740,6 +819,16 @@ onBeforeUnmount(() => {
                   @click="openMoveDialogForNodes([row])"
                 >
                   移动
+                </el-button>
+                <el-button
+                  link
+                  type="danger"
+                  native-type="button"
+                  :icon="Delete"
+                  :aria-label="`删除 ${row.name}（移入回收站）`"
+                  @click="openSoftDeleteDialog([row])"
+                >
+                  删除
                 </el-button>
               </div>
             </template>
@@ -829,6 +918,67 @@ onBeforeUnmount(() => {
             @click="handleSubmitRename"
           >
             确定
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      :model-value="deleteVisible"
+      title="移入虚拟回收站"
+      width="min(480px, 94vw)"
+      destroy-on-close
+      :close-on-click-modal="!deleteSubmitting"
+      :close-on-press-escape="!deleteSubmitting"
+      :show-close="!deleteSubmitting"
+      @update:model-value="handleDeleteVisibleChange"
+    >
+      <p class="dialog-context">
+        即将把以下 <strong>{{ deletingNodes.length }}</strong> 项移入虚拟回收站。此操作仅逻辑隔离，不会立即删除底层物理文件。
+      </p>
+      <p v-if="deletingDirCount > 0" class="delete-cascade-note">
+        所选内容包含 <strong>{{ deletingDirCount }}</strong> 个目录，其下当前活跃子项将一并移入回收站，历史已回收条目保持隔离。
+      </p>
+      <ul class="delete-target-list">
+        <li v-for="node in deletingPreviewNodes" :key="node.id" class="delete-target-item">
+          <el-tag size="small" effect="plain" :type="node.nodeType === 'DIR' ? 'warning' : 'info'">
+            {{ node.nodeType === 'DIR' ? '目录' : '文件' }}
+          </el-tag>
+          <div class="delete-target-meta">
+            <span class="delete-target-name">{{ node.name }}</span>
+            <code class="delete-target-path">{{ node.logicalPath }}</code>
+          </div>
+        </li>
+      </ul>
+      <p v-if="deletingOverflowCount > 0" class="delete-overflow-note">
+        另有 {{ deletingOverflowCount }} 项未展开显示。
+      </p>
+      <el-alert
+        v-if="deleteError"
+        type="error"
+        role="alert"
+        :title="deleteError"
+        :closable="false"
+        show-icon
+        class="dialog-error"
+      />
+      <template #footer>
+        <div class="dialog-footer">
+          <el-button
+            autofocus
+            native-type="button"
+            :disabled="deleteSubmitting"
+            @click="deleteVisible = false"
+          >
+            取消
+          </el-button>
+          <el-button
+            type="danger"
+            native-type="button"
+            :loading="deleteSubmitting"
+            @click="handleSubmitSoftDelete"
+          >
+            确认移入回收站
           </el-button>
         </div>
       </template>
@@ -1148,6 +1298,63 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.delete-cascade-note {
+  margin: 0 0 12px;
+  font-size: 0.84rem;
+  color: #b45309;
+}
+
+.delete-target-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+  max-block-size: 220px;
+  overflow: auto;
+}
+
+.delete-target-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--mcd-border);
+  border-radius: 6px;
+  background-color: var(--mcd-bg-page);
+}
+
+.delete-target-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.delete-target-name {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--mcd-text-primary);
+  word-break: break-word;
+}
+
+.delete-target-path {
+  font-size: 0.76rem;
+  color: var(--mcd-text-muted);
+  word-break: break-all;
+}
+
+.delete-overflow-note {
+  margin: 0 0 12px;
+  font-size: 0.8rem;
+  color: var(--mcd-text-muted);
+}
+
+.dialog-error {
+  margin-block-start: 4px;
 }
 
 @media (max-width: 640px) {
