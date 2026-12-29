@@ -7,6 +7,7 @@ import {
   type StorageScanResponse,
   type StorageSourceResponse
 } from '@/api/sources'
+import {listVfsDirectories} from '@/api/vfs'
 import {
   CONFLICT_STRATEGY_OPTIONS,
   MAX_BASE_PATH_LENGTH,
@@ -16,6 +17,11 @@ import {
   summarizeSourceLocation,
   validateRelativeStoragePath
 } from '@/utils/storageSource'
+import {
+  ROOT_PARENT_ID,
+  buildDirectoryTree,
+  type VfsDirectoryTreeNode
+} from '@/utils/vfs'
 
 const props = defineProps<{
   modelValue: boolean
@@ -30,13 +36,24 @@ const emit = defineEmits<{
 
 const prefix = ref('')
 const conflictStrategy = ref<ConflictStrategy>('AUTO_RENAME')
-const targetParentId = ref<number>(0)
+const targetParentId = ref<number>(ROOT_PARENT_ID)
 const showAdvanced = ref(false)
 const prefixError = ref('')
 const targetParentError = ref('')
+const directoryTree = ref<VfsDirectoryTreeNode[]>(buildDirectoryTree([]))
+const loadingDirectories = ref(false)
+const directoryLoadError = ref('')
 const scanning = ref(false)
 const scanResult = ref<StorageScanResponse | null>(null)
 const scanError = ref('')
+
+let dirLoadSeq = 0
+
+const directoryTreeProps = {
+  value: 'id',
+  label: 'name',
+  children: 'children'
+}
 
 const currentStrategyDescription = computed(
   () =>
@@ -79,17 +96,39 @@ watch(
     if (!visible) return
     prefix.value = ''
     conflictStrategy.value = 'AUTO_RENAME'
-    targetParentId.value = 0
+    targetParentId.value = ROOT_PARENT_ID
     showAdvanced.value = false
     prefixError.value = ''
     targetParentError.value = ''
+    directoryLoadError.value = ''
     scanResult.value = null
     scanError.value = ''
+    void loadDirectoryTree()
   }
 )
 
-function handleTargetParentChange(value: number | null | undefined) {
-  targetParentId.value = value ?? 0
+async function loadDirectoryTree() {
+  const seq = ++dirLoadSeq
+  loadingDirectories.value = true
+  directoryLoadError.value = ''
+  try {
+    const directories = await listVfsDirectories()
+    if (seq !== dirLoadSeq) return
+    directoryTree.value = buildDirectoryTree(directories)
+  } catch (err) {
+    if (seq !== dirLoadSeq) return
+    directoryTree.value = buildDirectoryTree([])
+    directoryLoadError.value = err instanceof Error ? err.message : '加载目录树失败，已回退为默认根目录'
+  } finally {
+    if (seq === dirLoadSeq) {
+      loadingDirectories.value = false
+    }
+  }
+}
+
+function handleTargetParentChange(value: number | string | null | undefined) {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  targetParentId.value = Number.isInteger(parsed) && parsed >= ROOT_PARENT_ID ? parsed : ROOT_PARENT_ID
   targetParentError.value = ''
 }
 
@@ -225,19 +264,42 @@ async function handleScan() {
         <el-form-item
           v-show="showAdvanced"
           id="scan-advanced-panel"
-          label="目标父目录 ID"
+          label="目标挂载目录"
           :error="targetParentError"
           class="advanced-item"
         >
-          <el-input-number
-            :model-value="targetParentId"
-            :min="0"
-            :step="1"
-            :precision="0"
-            @update:model-value="handleTargetParentChange"
-          />
+          <div class="dir-picker-row">
+            <el-tree-select
+              :model-value="targetParentId"
+              :data="directoryTree"
+              :props="directoryTreeProps"
+              node-key="id"
+              check-strictly
+              filterable
+              default-expand-all
+              :render-after-expand="false"
+              :loading="loadingDirectories"
+              placeholder="请选择目标虚拟目录"
+              aria-label="选择存量扫描目标挂载目录"
+              style="inline-size: 100%"
+              @update:model-value="handleTargetParentChange"
+            >
+              <template #default="{ data }">
+                <span class="dir-option-row">
+                  <span class="dir-option-name">{{ data.name }}</span>
+                  <code class="dir-option-path">{{ data.logicalPath }}</code>
+                </span>
+              </template>
+            </el-tree-select>
+          </div>
+          <div v-if="directoryLoadError" class="dir-load-error">
+            <span>{{ directoryLoadError }}</span>
+            <el-button link type="primary" size="small" native-type="button" @click="loadDirectoryTree">
+              重试加载
+            </el-button>
+          </div>
           <p class="field-hint">
-            默认 <code>0</code> 表示挂载至逻辑根目录 <code>/</code>；待 VFS 目录树接口就绪后将升级为目录选择器。
+            默认挂载至逻辑根目录 <code>/</code>（ID <code>0</code>），也可选择已有任意活跃虚拟目录。
           </p>
         </el-form-item>
       </div>
@@ -343,6 +405,36 @@ async function handleScan() {
 
 .advanced-item {
   margin-block-start: 10px;
+}
+
+.dir-picker-row {
+  inline-size: 100%;
+}
+
+.dir-option-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.dir-option-name {
+  color: var(--mcd-text-primary);
+}
+
+.dir-option-path {
+  font-size: 0.74rem;
+  color: var(--mcd-text-muted);
+}
+
+.dir-load-error {
+  margin-block-start: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: #dc2626;
 }
 
 .feedback-alert {
