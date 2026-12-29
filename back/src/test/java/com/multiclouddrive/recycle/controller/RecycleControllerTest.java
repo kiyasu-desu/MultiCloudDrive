@@ -5,9 +5,13 @@ import com.multiclouddrive.common.exception.BusinessException;
 import com.multiclouddrive.common.exception.GlobalExceptionHandler;
 import com.multiclouddrive.recycle.dto.RecycleItemResponse;
 import com.multiclouddrive.recycle.dto.RecycleListResponse;
+import com.multiclouddrive.recycle.dto.RecycleRestoreRequest;
+import com.multiclouddrive.recycle.dto.RecycleRestoreResponse;
+import com.multiclouddrive.recycle.dto.RecycleRestoreResponse.RestoredItem;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteRequest;
 import com.multiclouddrive.recycle.dto.RecycleSoftDeleteResponse;
 import com.multiclouddrive.recycle.service.RecycleQueryService;
+import com.multiclouddrive.recycle.service.RecycleRestoreService;
 import com.multiclouddrive.recycle.service.RecycleSoftDeleteService;
 import com.multiclouddrive.vfs.model.VirtualNodeType;
 import org.junit.jupiter.api.Test;
@@ -57,6 +61,12 @@ class RecycleControllerTest {
      */
     @MockitoBean
     private RecycleQueryService recycleQueryService;
+
+    /**
+     * 模拟的回收站还原服务
+     */
+    @MockitoBean
+    private RecycleRestoreService recycleRestoreService;
 
     /**
      * 验证批量软删除接口正常路由、响应字段序列化且不含敏感字段
@@ -188,5 +198,80 @@ class RecycleControllerTest {
         mockMvc.perform(get("/api/v1/recycle").param("sortBy", "bad"))
             .andExpect(status().isBadRequest())
             .andExpect(jsonPath("$.code").value(400));
+    }
+
+    /**
+     * 验证还原接口缺省与显式 {@code targetParentId} 路由绑定及响应脱敏
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRouteRestoreEndpointWithDefaultAndExplicitTargetParent() throws Exception {
+        RecycleRestoreResponse resp = new RecycleRestoreResponse(
+            "batch-rst-1", 1, 2, 1,
+            List.of(new RestoredItem(10L, VirtualNodeType.DIR, "docs", 0L, "/docs", Boolean.TRUE))
+        );
+        when(recycleRestoreService.restore(any(RecycleRestoreRequest.class))).thenReturn(resp);
+
+        mockMvc.perform(post("/api/v1/recycle/restore")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[10]}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.batchId").value("batch-rst-1"))
+            .andExpect(jsonPath("$.data.fallbackToRootCount").value(1))
+            .andExpect(jsonPath("$.data.items[0].fallbackToRoot").value(true))
+            .andExpect(jsonPath("$.data.encryptedConfig").doesNotExist())
+            .andExpect(jsonPath("$.data.objectKey").doesNotExist());
+
+        mockMvc.perform(post("/api/v1/recycle/restore")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[10],\"targetParentId\":5}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.restoredCount").value(1));
+
+        verify(recycleRestoreService).restore(eq(new RecycleRestoreRequest(List.of(10L), null)));
+        verify(recycleRestoreService).restore(eq(new RecycleRestoreRequest(List.of(10L), 5L)));
+    }
+
+    /**
+     * 验证还原接口拦截非法请求体并正确映射 404/409 业务异常
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldRejectInvalidRestorePayloadsAndMapBusinessExceptions() throws Exception {
+        String oversizedIds = LongStream.rangeClosed(1L, RecycleRestoreRequest.MAX_BATCH_RESTORE_SIZE + 1L)
+            .mapToObj(String::valueOf)
+            .collect(Collectors.joining(","));
+        for (String payload : List.of(
+            "{\"nodeIds\":[]}",
+            "{\"nodeIds\":[0]}",
+            "{\"nodeIds\":[1],\"targetParentId\":-1}",
+            "{\"nodeIds\":[" + oversizedIds + "]}"
+        )) {
+            mockMvc.perform(post("/api/v1/recycle/restore")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(payload))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400));
+        }
+        verifyNoInteractions(recycleRestoreService);
+
+        when(recycleRestoreService.restore(eq(new RecycleRestoreRequest(List.of(99L), null))))
+            .thenThrow(new BusinessException(ErrorCode.NOT_FOUND, "待还原节点不存在"));
+        when(recycleRestoreService.restore(eq(new RecycleRestoreRequest(List.of(88L), null))))
+            .thenThrow(new BusinessException(ErrorCode.CONFLICT, "目标目录下已存在同名节点"));
+
+        mockMvc.perform(post("/api/v1/recycle/restore")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[99]}"))
+            .andExpect(status().isNotFound())
+            .andExpect(jsonPath("$.code").value(404));
+        mockMvc.perform(post("/api/v1/recycle/restore")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[88]}"))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.code").value(409));
     }
 }
