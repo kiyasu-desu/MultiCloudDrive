@@ -7,7 +7,9 @@ import com.multiclouddrive.snapshot.model.NodeLatestSnapshotProjection;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 
@@ -31,6 +33,33 @@ public interface OperationSnapshotMapper extends BaseMapper<OperationSnapshot> {
             .eq(OperationSnapshot::getBatchId, batchId)
             .orderByAsc(OperationSnapshot::getId));
     }
+
+    /**
+     * 按批次号加排他行锁查询操作快照记录（经由 MyBatis-Plus 激活 JSONB {@code TypeHandler} 自动结果映射）
+     *
+     * @param batchId 操作批次 UUID
+     * @return 按主键升序排列并已加 {@code FOR UPDATE} 锁的快照记录列表；批次号为空白时返回空列表
+     */
+    default List<OperationSnapshot> selectByBatchIdForUpdate(String batchId) {
+        if (batchId == null || batchId.isBlank()) {
+            return List.of();
+        }
+        return selectList(new LambdaQueryWrapper<OperationSnapshot>()
+            .eq(OperationSnapshot::getBatchId, batchId)
+            .orderByAsc(OperationSnapshot::getId)
+            .last("FOR UPDATE"));
+    }
+
+    /**
+     * 将指定批次内处于 {@code COMMITTED} 状态的快照记录原子更新为 {@code ROLLED_BACK}
+     *
+     * @param batchId      操作批次 UUID
+     * @param rolledBackAt 回滚完成时间
+     * @return 受影响行数
+     */
+    @Update("UPDATE operation_snapshot SET status = 'ROLLED_BACK', rolled_back_at = #{rolledBackAt} "
+        + "WHERE batch_id = #{batchId} AND status = 'COMMITTED'")
+    int markBatchRolledBack(@Param("batchId") String batchId, @Param("rolledBackAt") Instant rolledBackAt);
 
     /**
      * 按批次号集合批量查询操作快照记录（经由 MyBatis-Plus 激活 JSONB {@code TypeHandler} 自动结果映射）
