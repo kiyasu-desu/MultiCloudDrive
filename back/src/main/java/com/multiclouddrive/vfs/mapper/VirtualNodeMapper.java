@@ -358,4 +358,75 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
         + "LEFT JOIN valid_orig_parents vop ON vop.target_id = tn.original_parent_id "
         + "ORDER BY tn.deleted_at DESC NULLS LAST, tn.id DESC")
     List<RecycledNodeProjection> selectTopLevelRecycledWithStats();
+
+    /**
+     * 按主键升序加排他锁查询待还原回收节点、其全部 {@code RECYCLED} 子树以及目标/原父目录的活跃祖先链路
+     *
+     * @param rootIds        待还原的种子节点 ID 集合（调用方须确保非空）
+     * @param targetParentId 可选显式目标父目录 ID（{@code null} 时按各顶层节点的 {@code original_parent_id} 锁定；
+     *                       {@code 0} 时仅锁定回收子树）
+     * @return 按主键升序排列并已加 {@code FOR UPDATE} 锁的节点列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE seed_nodes AS ("
+        + "SELECT id, parent_id, node_type, status, original_parent_id FROM virtual_node WHERE id IN "
+        + "<foreach collection='rootIds' item='rootId' open='(' separator=',' close=')'>#{rootId}</foreach>"
+        + "), down_recycled AS ("
+        + "SELECT id, parent_id, node_type, 0 AS depth, ARRAY[id] AS visited FROM seed_nodes WHERE status = 'RECYCLED' "
+        + "UNION ALL "
+        + "SELECT c.id, c.parent_id, c.node_type, d.depth + 1, d.visited || c.id "
+        + "FROM virtual_node c INNER JOIN down_recycled d ON c.parent_id = d.id "
+        + "WHERE d.node_type = 'DIR' AND c.status = 'RECYCLED' "
+        + "AND d.depth &lt; 1024 AND NOT (c.id = ANY(d.visited))"
+        + "), parent_seeds AS ("
+        + "<choose>"
+        + "<when test='targetParentId != null and targetParentId &gt; 0'>"
+        + "SELECT id, parent_id, 0 AS depth, ARRAY[id] AS visited FROM virtual_node WHERE id = #{targetParentId}"
+        + "</when>"
+        + "<when test='targetParentId != null and targetParentId == 0'>"
+        + "SELECT id, parent_id, 0 AS depth, ARRAY[id] AS visited FROM virtual_node WHERE 1 = 0"
+        + "</when>"
+        + "<otherwise>"
+        + "SELECT p.id, p.parent_id, 0 AS depth, ARRAY[p.id] AS visited FROM virtual_node p "
+        + "WHERE p.status = 'ACTIVE' AND p.node_type = 'DIR' AND p.id IN ("
+        + "SELECT DISTINCT original_parent_id FROM seed_nodes "
+        + "WHERE status = 'RECYCLED' AND parent_id = 0 AND original_parent_id IS NOT NULL AND original_parent_id &gt; 0)"
+        + "</otherwise>"
+        + "</choose>"
+        + "), up_active_parents AS ("
+        + "SELECT id, parent_id, depth, visited FROM parent_seeds "
+        + "UNION ALL "
+        + "SELECT a.id, a.parent_id, u.depth + 1, u.visited || a.id "
+        + "FROM virtual_node a INNER JOIN up_active_parents u ON a.id = u.parent_id "
+        + "WHERE u.parent_id &gt; 0 AND a.status = 'ACTIVE' AND a.node_type = 'DIR' "
+        + "AND u.depth &lt; 1024 AND NOT (a.id = ANY(u.visited))"
+        + ") "
+        + "SELECT id, parent_id, node_type, name, logical_path, file_object_id, status, "
+        + "original_parent_id, deleted_at, created_at, updated_at FROM virtual_node "
+        + "WHERE id IN (SELECT id FROM seed_nodes UNION SELECT id FROM down_recycled "
+        + "UNION SELECT id FROM up_active_parents) ORDER BY id FOR UPDATE"
+        + "</script>")
+    List<VirtualNode> selectRecycledSubtreesForUpdate(
+        @Param("rootIds") Collection<Long> rootIds,
+        @Param("targetParentId") Long targetParentId
+    );
+
+    /**
+     * 将处于 {@code RECYCLED} 状态的虚拟节点还原为 {@code ACTIVE}，清空回收元信息并更新父节点与完整逻辑路径
+     *
+     * @param id          虚拟节点主键 ID
+     * @param parentId    还原后的父节点 ID（{@code 0} 表示逻辑根目录）
+     * @param logicalPath 还原后重新计算的完整逻辑路径
+     * @param updatedAt   更新时间
+     * @return 受影响行数（非回收态或不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE virtual_node SET parent_id = #{parentId}, logical_path = #{logicalPath}, "
+        + "status = 'ACTIVE', original_parent_id = NULL, deleted_at = NULL, updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND status = 'RECYCLED'")
+    int markRestored(
+        @Param("id") Long id,
+        @Param("parentId") Long parentId,
+        @Param("logicalPath") String logicalPath,
+        @Param("updatedAt") Instant updatedAt
+    );
 }
