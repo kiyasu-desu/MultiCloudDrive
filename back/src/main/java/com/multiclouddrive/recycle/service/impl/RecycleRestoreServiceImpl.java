@@ -87,6 +87,7 @@ public class RecycleRestoreServiceImpl implements RecycleRestoreService {
 
         List<RestorePlan> topPlans = buildTopLevelPlans(uniqueNodeIds, explicitTarget, lockedById);
         List<DescendantUpdate> descendantUpdates = computeDescendantUpdates(topPlans, lockedById);
+        verifyLockedRecycledDescendantsComplete(topPlans, lockedById);
         validateNameConflicts(topPlans);
 
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
@@ -228,8 +229,16 @@ public class RecycleRestoreServiceImpl implements RecycleRestoreService {
                 return false;
             }
             VirtualNode node = lockedById.get(cursorId);
-            if (node == null
-                || node.getStatus() != VirtualNodeStatus.ACTIVE
+            if (node == null) {
+                VirtualNode live = virtualNodeMapper.selectById(cursorId);
+                if (live != null
+                    && live.getStatus() == VirtualNodeStatus.ACTIVE
+                    && live.getNodeType() == VirtualNodeType.DIR) {
+                    throw new BusinessException(ErrorCode.CONFLICT, "目标父目录结构已发生并发变更，请重试");
+                }
+                return false;
+            }
+            if (node.getStatus() != VirtualNodeStatus.ACTIVE
                 || node.getNodeType() != VirtualNodeType.DIR) {
                 return false;
             }
@@ -289,6 +298,31 @@ public class RecycleRestoreServiceImpl implements RecycleRestoreService {
             children.sort(byId);
         }
         return index;
+    }
+
+    private void verifyLockedRecycledDescendantsComplete(
+        List<RestorePlan> topPlans,
+        Map<Long, VirtualNode> lockedById
+    ) {
+        List<Long> topDirIds = new ArrayList<>(topPlans.size());
+        for (RestorePlan plan : topPlans) {
+            if (plan.node().getNodeType() == VirtualNodeType.DIR) {
+                topDirIds.add(plan.node().getId());
+            }
+        }
+        if (topDirIds.isEmpty()) {
+            return;
+        }
+        List<Long> descendantIds = virtualNodeMapper.selectRecycledDescendantIds(topDirIds);
+        if (descendantIds == null || descendantIds.isEmpty()) {
+            return;
+        }
+        for (Long id : descendantIds) {
+            VirtualNode locked = lockedById.get(id);
+            if (locked == null || locked.getStatus() != VirtualNodeStatus.RECYCLED) {
+                throw new BusinessException(ErrorCode.CONFLICT, "回收站目录内容已发生并发变更，请刷新后重试");
+            }
+        }
     }
 
     private void validateNameConflicts(List<RestorePlan> topPlans) {

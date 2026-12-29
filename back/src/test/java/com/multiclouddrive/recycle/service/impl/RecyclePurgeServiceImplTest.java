@@ -41,7 +41,6 @@ import java.util.stream.LongStream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -253,6 +252,51 @@ class RecyclePurgeServiceImplTest {
         when(virtualNodeMapper.markPurged(eq(2L), any())).thenReturn(1);
 
         assertThat(purgeService.emptyRecycleBin()).isEqualTo(new RecyclePurgeResponse(1, 0, 0L, 0));
+    }
+
+    /**
+     * 验证阶段 1 锁后发现未锁定的 {@code RECYCLED} 后代时抛出 {@code 409}，且不执行销毁与物理删盘
+     */
+    @Test
+    void shouldRejectPurgeWithConflictWhenLockedRecycledDescendantsIncomplete() {
+        VirtualNode dir = node(1L, 0L, VirtualNodeType.DIR, "docs", null);
+        when(virtualNodeMapper.selectRecycledSubtreeFileObjectIds(List.of(1L))).thenReturn(List.of());
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(List.of(1L), 0L)).thenReturn(List.of(dir));
+        when(virtualNodeMapper.selectRecycledDescendantIds(List.of(1L))).thenReturn(List.of(2L));
+
+        assertError(new RecyclePurgeRequest(List.of(1L)), ErrorCode.CONFLICT);
+        verify(virtualNodeMapper, never()).markPurged(any(), any());
+        verifyNoInteractions(storageAdapter);
+    }
+
+    /**
+     * 验证清空回收站超过 200 项且跨分片共享对象归零后位于离线或停用源时，在第一片开始前整体拦截
+     */
+    @Test
+    void shouldPrecheckCrossChunkSharedZeroRefSourcesBeforeEmptyRecycleBin() {
+        List<Long> topIds = LongStream.rangeClosed(1L, 202L).boxed().toList();
+        List<Long> firstChunk = topIds.subList(0, RecyclePurgeRequest.MAX_BATCH_PURGE_SIZE);
+        List<Long> secondChunk = topIds.subList(RecyclePurgeRequest.MAX_BATCH_PURGE_SIZE, topIds.size());
+        FileObject shared = fileObject(501L, 40L, "k-shared", 64L, 2);
+
+        when(virtualNodeMapper.selectTopLevelRecycledIds()).thenReturn(topIds);
+        when(virtualNodeMapper.selectRecycledSubtreeFileObjectIdsAll(firstChunk)).thenReturn(List.of(501L));
+        when(virtualNodeMapper.selectRecycledSubtreeFileObjectIdsAll(secondChunk)).thenReturn(List.of(501L));
+        when(fileObjectMapper.selectByIds(List.of(501L))).thenReturn(List.of(shared));
+
+        when(storageSourceMapper.selectByIds(List.of(40L))).thenReturn(List.of(source(40L, HealthStatus.OFFLINE)));
+        assertThatThrownBy(() -> purgeService.emptyRecycleBin())
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.STORAGE_UNAVAILABLE);
+
+        when(storageSourceMapper.selectByIds(List.of(40L))).thenReturn(List.of(source(40L, HealthStatus.DISABLED)));
+        assertThatThrownBy(() -> purgeService.emptyRecycleBin())
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.CONFLICT);
+
+        verifyNoInteractions(transactionTemplate, storageAdapter);
     }
 
     private void mockSingleZeroRefPurge(

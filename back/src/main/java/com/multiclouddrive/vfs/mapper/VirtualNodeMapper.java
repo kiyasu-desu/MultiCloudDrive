@@ -366,7 +366,7 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
         + ") "
         + "SELECT tn.id, tn.parent_id, tn.node_type, tn.name, tn.logical_path, "
         + "tn.file_object_id, tn.status, tn.original_parent_id, "
-        + "CASE WHEN tn.original_parent_id = 0 THEN TRUE WHEN vop.target_id IS NOT NULL THEN TRUE ELSE FALSE END "
+        + "CASE WHEN tn.original_parent_id IS NULL OR tn.original_parent_id = 0 THEN TRUE WHEN vop.target_id IS NOT NULL THEN TRUE ELSE FALSE END "
         + "AS original_parent_available, "
         + "tn.deleted_at, tn.created_at, tn.updated_at, "
         + "fo.file_size, fo.mime_type, fo.storage_source_id, "
@@ -483,6 +483,49 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
         + "SELECT DISTINCT file_object_id FROM down_recycled WHERE file_object_id IS NOT NULL ORDER BY file_object_id"
         + "</script>")
     List<Long> selectRecycledSubtreeFileObjectIds(@Param("rootIds") Collection<Long> rootIds);
+
+    /**
+     * 无锁预发现指定顶层回收节点及其全部 {@code RECYCLED} 后代关联的物理文件对象 ID（保留重复项以统计共享引用扣减次数）
+     *
+     * @param rootIds 顶层回收节点 ID 集合（调用方须确保非空）
+     * @return 按主键升序排列且保留重复项的物理文件对象 ID 列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE down_recycled AS ("
+        + "SELECT id, node_type, file_object_id, 0 AS depth, ARRAY[id] AS visited "
+        + "FROM virtual_node WHERE status = 'RECYCLED' AND parent_id = 0 AND id IN "
+        + "<foreach collection='rootIds' item='rootId' open='(' separator=',' close=')'>#{rootId}</foreach> "
+        + "UNION ALL "
+        + "SELECT c.id, c.node_type, c.file_object_id, d.depth + 1, d.visited || c.id "
+        + "FROM virtual_node c INNER JOIN down_recycled d ON c.parent_id = d.id "
+        + "WHERE d.node_type = 'DIR' AND c.status = 'RECYCLED' "
+        + "AND d.depth &lt; 1024 AND NOT (c.id = ANY(d.visited))"
+        + ") "
+        + "SELECT file_object_id FROM down_recycled WHERE file_object_id IS NOT NULL ORDER BY file_object_id"
+        + "</script>")
+    List<Long> selectRecycledSubtreeFileObjectIdsAll(@Param("rootIds") Collection<Long> rootIds);
+
+    /**
+     * 递归查询指定根节点集合下的全部 {@code RECYCLED} 后代节点 ID（不含根节点自身，含深度上限与环检测）
+     *
+     * @param rootIds 起始根节点 ID 集合（调用方须确保非空）
+     * @return 按主键升序排列的回收态后代节点 ID 列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE down_tree AS ("
+        + "SELECT id, parent_id, 0 AS depth, ARRAY[id] AS visited "
+        + "FROM virtual_node "
+        + "WHERE status = 'RECYCLED' AND id IN "
+        + "<foreach collection='rootIds' item='rootId' open='(' separator=',' close=')'>#{rootId}</foreach> "
+        + "UNION ALL "
+        + "SELECT ch.id, ch.parent_id, d.depth + 1, d.visited || ch.id "
+        + "FROM virtual_node ch "
+        + "INNER JOIN down_tree d ON ch.parent_id = d.id "
+        + "WHERE ch.status = 'RECYCLED' AND d.depth &lt; 1024 AND NOT (ch.id = ANY(d.visited))"
+        + ") "
+        + "SELECT DISTINCT id FROM down_tree WHERE depth &gt; 0 ORDER BY id"
+        + "</script>")
+    List<Long> selectRecycledDescendantIds(@Param("rootIds") Collection<Long> rootIds);
 
     /**
      * 将处于 {@code RECYCLED} 状态的虚拟节点标记为终态 {@code PURGED} 并解绑物理文件对象引用

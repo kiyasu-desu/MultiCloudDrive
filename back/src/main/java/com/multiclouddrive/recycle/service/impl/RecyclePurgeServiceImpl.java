@@ -62,6 +62,11 @@ public class RecyclePurgeServiceImpl implements RecyclePurgeService {
     private static final int MAX_SUBTREE_DEPTH = 1024;
 
     /**
+     * 清空前批量预检单次查询最大 ID 数量
+     */
+    private static final int PRECHECK_BATCH_SIZE = 500;
+
+    /**
      * 单行数据库更新预期影响行数
      */
     private static final int SINGLE_AFFECTED_ROW = 1;
@@ -111,6 +116,7 @@ public class RecyclePurgeServiceImpl implements RecyclePurgeService {
         if (topLevelIds == null || topLevelIds.isEmpty()) {
             return RecyclePurgeResponse.empty();
         }
+        precheckEmptyStorageSources(topLevelIds);
         int totalPurged = 0;
         int totalDeleted = 0;
         long totalReclaimed = 0L;
@@ -180,6 +186,7 @@ public class RecyclePurgeServiceImpl implements RecyclePurgeService {
         if (topLevelNodes.isEmpty()) {
             return new PhaseOneResult(0, List.of());
         }
+        verifyLockedRecycledDescendantsComplete(topLevelNodes, nodeById);
         List<VirtualNode> nodesToPurge = collectRecycledSubtreeNodes(topLevelNodes, nodeById);
         Map<Long, Integer> decrementByFoId = aggregateRefDecrements(nodesToPurge);
 
@@ -390,6 +397,93 @@ public class RecyclePurgeServiceImpl implements RecyclePurgeService {
             }
         }
         return result;
+    }
+
+    private void precheckEmptyStorageSources(List<Long> topLevelIds) {
+        Map<Long, Integer> totalDeltaByFoId = new TreeMap<>();
+        for (int i = 0; i < topLevelIds.size(); i += RecyclePurgeRequest.MAX_BATCH_PURGE_SIZE) {
+            int end = Math.min(topLevelIds.size(), i + RecyclePurgeRequest.MAX_BATCH_PURGE_SIZE);
+            List<Long> chunk = topLevelIds.subList(i, end);
+            List<Long> foIds = virtualNodeMapper.selectRecycledSubtreeFileObjectIdsAll(chunk);
+            if (foIds == null || foIds.isEmpty()) {
+                continue;
+            }
+            for (Long foId : foIds) {
+                if (foId != null) {
+                    totalDeltaByFoId.merge(foId, 1, Integer::sum);
+                }
+            }
+        }
+        if (totalDeltaByFoId.isEmpty()) {
+            return;
+        }
+
+        List<Long> allFoIds = new ArrayList<>(totalDeltaByFoId.keySet());
+        Set<Long> zeroRefSourceIds = new TreeSet<>();
+        for (int i = 0; i < allFoIds.size(); i += PRECHECK_BATCH_SIZE) {
+            int end = Math.min(allFoIds.size(), i + PRECHECK_BATCH_SIZE);
+            List<FileObject> objects = fileObjectMapper.selectByIds(allFoIds.subList(i, end));
+            if (objects == null || objects.isEmpty()) {
+                continue;
+            }
+            for (FileObject fo : objects) {
+                if (fo == null || fo.getId() == null || fo.getStorageSourceId() == null) {
+                    continue;
+                }
+                int delta = totalDeltaByFoId.getOrDefault(fo.getId(), 0);
+                if (Math.max(0, safeInt(fo.getRefCount()) - delta) == 0) {
+                    zeroRefSourceIds.add(fo.getStorageSourceId());
+                }
+            }
+        }
+        if (zeroRefSourceIds.isEmpty()) {
+            return;
+        }
+
+        List<Long> sourceIds = new ArrayList<>(zeroRefSourceIds);
+        for (int i = 0; i < sourceIds.size(); i += PRECHECK_BATCH_SIZE) {
+            int end = Math.min(sourceIds.size(), i + PRECHECK_BATCH_SIZE);
+            List<StorageSource> sources = storageSourceMapper.selectByIds(sourceIds.subList(i, end));
+            if (sources == null || sources.isEmpty()) {
+                continue;
+            }
+            for (StorageSource source : sources) {
+                if (source == null) {
+                    continue;
+                }
+                if (source.getHealthStatus() == HealthStatus.DISABLED) {
+                    throw new BusinessException(ErrorCode.CONFLICT, "待删物理文件所属存储源已停用，请先启用后再销毁");
+                }
+                if (source.getHealthStatus() == HealthStatus.OFFLINE) {
+                    throw new BusinessException(ErrorCode.STORAGE_UNAVAILABLE, "待删物理文件所属存储源当前离线不可达");
+                }
+            }
+        }
+    }
+
+    private void verifyLockedRecycledDescendantsComplete(
+        List<VirtualNode> topLevelNodes,
+        Map<Long, VirtualNode> nodeById
+    ) {
+        List<Long> topDirIds = new ArrayList<>(topLevelNodes.size());
+        for (VirtualNode node : topLevelNodes) {
+            if (node.getNodeType() == VirtualNodeType.DIR) {
+                topDirIds.add(node.getId());
+            }
+        }
+        if (topDirIds.isEmpty()) {
+            return;
+        }
+        List<Long> descendantIds = virtualNodeMapper.selectRecycledDescendantIds(topDirIds);
+        if (descendantIds == null || descendantIds.isEmpty()) {
+            return;
+        }
+        for (Long id : descendantIds) {
+            VirtualNode locked = nodeById.get(id);
+            if (locked == null || locked.getStatus() != VirtualNodeStatus.RECYCLED) {
+                throw new BusinessException(ErrorCode.CONFLICT, "回收站目录内容已发生并发变更，请刷新后重试");
+            }
+        }
     }
 
     private Map<Long, Integer> aggregateRefDecrements(List<VirtualNode> nodesToPurge) {
