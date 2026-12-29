@@ -274,4 +274,28 @@ public interface VirtualNodeMapper extends BaseMapper<VirtualNode> {
         @Param("logicalPath") String logicalPath,
         @Param("updatedAt") Instant updatedAt
     );
+
+    /**
+     * 将处于 {@code ACTIVE} 状态的虚拟节点标记为 {@code RECYCLED}，同时更新回收态父节点、原父节点 ID、删除时间与更新时间
+     * <br>
+     * 顶层软删除节点传入 {@code parentId = 0} 以挂入虚拟回收站根视图；级联软删除的活跃后代保留其当前 {@code parentId} 不变
+     *
+     * @param id               虚拟节点主键 ID
+     * @param parentId         回收后的父节点 ID（顶层软删除为 {@code 0}，级联后代为原 {@code parentId}）
+     * @param originalParentId 软删除前的父节点 ID
+     * @param deletedAt        移入虚拟回收站的时间
+     * @param updatedAt        更新时间
+     * @return 受影响行数（非活跃或不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE virtual_node "
+        + "SET parent_id = #{parentId}, status = 'RECYCLED', "
+        + "original_parent_id = #{originalParentId}, deleted_at = #{deletedAt}, updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND status = 'ACTIVE'")
+    int markRecycled(
+        @Param("id") Long id,
+        @Param("parentId") Long parentId,
+        @Param("originalParentId") Long originalParentId,
+        @Param("deletedAt") Instant deletedAt,
+        @Param("updatedAt") Instant updatedAt
+    );
 }
