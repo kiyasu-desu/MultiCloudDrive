@@ -1,5 +1,6 @@
 package com.multiclouddrive.snapshot;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.multiclouddrive.snapshot.entity.OperationSnapshot;
 import com.multiclouddrive.snapshot.mapper.OperationSnapshotMapper;
 import com.multiclouddrive.snapshot.model.NodeLatestSnapshotProjection;
@@ -14,9 +15,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -25,11 +29,17 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * 操作快照查询 Mapper PostgreSQL 集成测试
+ * 操作快照查询 Mapper 与 REST 接口 PostgreSQL 集成测试
  */
 @SpringBootTest
+@AutoConfigureMockMvc
 @ActiveProfiles("test")
 class OperationSnapshotQueryIntegrationTest {
 
@@ -37,6 +47,18 @@ class OperationSnapshotQueryIntegrationTest {
      * 集成测试专用前缀
      */
     private static final String TEST_PREFIX = "snap-qry-it-";
+
+    /**
+     * 模拟 MVC 执行器
+     */
+    @Autowired
+    private MockMvc mockMvc;
+
+    /**
+     * JSON 解析器
+     */
+    @Autowired
+    private ObjectMapper objectMapper;
 
     /**
      * 操作快照表 Mapper
@@ -153,6 +175,79 @@ class OperationSnapshotQueryIntegrationTest {
             List.of(sClean.getId(), sRenamed.getId(), sNewChild.getId(), sMovedIn.getId())
         );
         assertThat(blocked).containsExactlyInAnyOrder(sNewChild.getId(), sMovedIn.getId());
+    }
+
+    /**
+     * 端到端验证快照列表筛选分页、详情三态对照、脱敏与可回滚状态预判
+     *
+     * @throws Exception MockMvc 执行异常
+     */
+    @Test
+    void shouldQuerySnapshotsEndToEndWithRollbackabilityChecks() throws Exception {
+        long parentId = mkdir(0L, TEST_PREFIX + "parent");
+        long targetParentId = mkdir(0L, TEST_PREFIX + "dest");
+        long childId = mkdir(parentId, TEST_PREFIX + "item%1");
+        String renameBatch = mutateBatch(patch("/api/v1/vfs/rename"), Map.of("nodeId", childId, "newName", TEST_PREFIX + "item%2"));
+        String moveBatch = mutateBatch(patch("/api/v1/vfs/move"), Map.of("nodeIds", List.of(childId), "targetParentId", targetParentId));
+
+        // 连续操作后旧批次被拦截、新批次可回滚；父目录更名仅改 logicalPath 不误拦
+        mockMvc.perform(get("/api/v1/snapshots/" + renameBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false))
+            .andExpect(jsonPath("$.data.nonRollbackReason").exists());
+        mutateBatch(patch("/api/v1/vfs/rename"), Map.of("nodeId", targetParentId, "newName", TEST_PREFIX + "dest-renamed"));
+        String detailJson = mockMvc.perform(get("/api/v1/snapshots/" + moveBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(true))
+            .andExpect(jsonPath("$.data.items[0].beforeState.parentId").value(parentId))
+            .andExpect(jsonPath("$.data.items[0].afterState.parentId").value(targetParentId))
+            .andExpect(jsonPath("$.data.items[0].currentState.logicalPath").value("/" + TEST_PREFIX + "dest-renamed/" + TEST_PREFIX + "item%2"))
+            .andReturn().getResponse().getContentAsString();
+        assertThat(detailJson).doesNotContain("encryptedConfig", "objectKey");
+
+        // 通配符 % 按字面量匹配；分页与倒序生效
+        mockMvc.perform(get("/api/v1/snapshots").param("opType", "MOVE").param("status", "COMMITTED")
+                .param("keyword", TEST_PREFIX + "item%2").param("page", "1").param("pageSize", "1"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.total").value(1))
+            .andExpect(jsonPath("$.data.items[0].batchId").value(moveBatch));
+
+        // 还原目录后未新增子项可回滚，新建活跃子目录后拦截；彻底销毁后标记 PURGED 且拦截
+        long dirId = mkdir(0L, TEST_PREFIX + "rst-dir");
+        mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(dirId)));
+        String restoreBatch = mutateBatch(post("/api/v1/recycle/restore"), Map.of("nodeIds", List.of(dirId)));
+        mockMvc.perform(get("/api/v1/snapshots/" + restoreBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(true));
+        mkdir(dirId, "new-child");
+        mockMvc.perform(get("/api/v1/snapshots/" + restoreBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false));
+
+        long purgeId = mkdir(0L, TEST_PREFIX + "purge-dir");
+        String delBatch = mutateBatch(post("/api/v1/recycle/soft-delete"), Map.of("nodeIds", List.of(purgeId)));
+        mockMvc.perform(post("/api/v1/recycle/purge").contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("nodeIds", List.of(purgeId)))))
+            .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/snapshots/" + delBatch))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.rollbackable").value(false))
+            .andExpect(jsonPath("$.data.items[0].currentState.status").value("PURGED"));
+        mockMvc.perform(get("/api/v1/snapshots/non-existent-batch")).andExpect(status().isNotFound());
+    }
+
+    private long mkdir(long parentId, String name) throws Exception {
+        String body = mockMvc.perform(post("/api/v1/vfs/mkdir").contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(Map.of("parentId", parentId, "name", name))))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        return objectMapper.readTree(body).path("data").path("id").asLong();
+    }
+
+    private String mutateBatch(org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder req, Map<String, Object> payload) throws Exception {
+        String body = mockMvc.perform(req.contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(payload)))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        return objectMapper.readTree(body).path("data").path("batchId").asText();
     }
 
     private VirtualNode insertNode(long parentId, VirtualNodeType type, String name, Instant time) {
