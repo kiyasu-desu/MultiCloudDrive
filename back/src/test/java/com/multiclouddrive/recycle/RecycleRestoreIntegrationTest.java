@@ -27,6 +27,10 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
@@ -58,9 +62,34 @@ class RecycleRestoreIntegrationTest {
     private static final String RESTORE_API = "/api/v1/recycle/restore";
 
     /**
+     * 回收站彻底销毁接口路径
+     */
+    private static final String PURGE_API = "/api/v1/recycle/purge";
+
+    /**
      * VFS 接口基础路径
      */
     private static final String VFS_API = "/api/v1/vfs";
+
+    /**
+     * 并发测试等待超时秒数
+     */
+    private static final long CONCURRENCY_TIMEOUT_SECONDS = 15L;
+
+    /**
+     * HTTP 状态码常量
+     */
+    private static final int HTTP_OK = 200;
+
+    /**
+     * HTTP 404 状态码常量
+     */
+    private static final int HTTP_NOT_FOUND = 404;
+
+    /**
+     * HTTP 409 状态码常量
+     */
+    private static final int HTTP_CONFLICT = 409;
 
     /**
      * 模拟 MVC 请求执行器
@@ -292,6 +321,176 @@ class RecycleRestoreIntegrationTest {
         assertThat(virtualNodeMapper.selectById(dupDir).getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
         assertThat(snapshotMapper.selectByTargetNodeId(okDir))
             .allMatch(s -> s.getOpType() != OperationType.RESTORE);
+    }
+
+    /**
+     * 验证并发对同一回收目录执行还原与彻底销毁时无死锁且不产生孤儿 {@code RECYCLED} 子节点
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc、并发或文件 IO 异常
+     */
+    @Test
+    void shouldSerializeConcurrentRestoreAndPurgeOnDirectoryWithoutOrphans(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("inside.txt"), "inside", StandardCharsets.UTF_8);
+        long sourceId = createLocalSource(TEST_PREFIX + "race-rp-src", tempDir);
+        long workId = createDirectory(0L, TEST_PREFIX + "race-rp-work");
+        long docsId = createDirectory(workId, "docs");
+        scanInto(sourceId, docsId, 1);
+        long childId = findActiveNodeId(docsId, "inside.txt");
+        softDelete(List.of(docsId));
+
+        String restoreBody = objectMapper.writeValueAsString(Map.of("nodeIds", List.of(docsId)));
+        String purgeBody = objectMapper.writeValueAsString(Map.of("nodeIds", List.of(docsId)));
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger restoreStatus = new AtomicInteger();
+        AtomicInteger purgeStatus = new AtomicInteger();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+
+        Thread restoreThread = new Thread(
+            () -> runPostConcurrently(RESTORE_API, restoreBody, ready, start, restoreStatus, error),
+            "recycle-rst-race-restore"
+        );
+        Thread purgeThread = new Thread(
+            () -> runPostConcurrently(PURGE_API, purgeBody, ready, start, purgeStatus, error),
+            "recycle-rst-race-purge"
+        );
+        restoreThread.start();
+        purgeThread.start();
+
+        assertThat(ready.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        start.countDown();
+        restoreThread.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+        purgeThread.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+
+        assertThat(restoreThread.isAlive()).isFalse();
+        assertThat(purgeThread.isAlive()).isFalse();
+        assertThat(error.get()).isNull();
+
+        List<Integer> statuses = List.of(restoreStatus.get(), purgeStatus.get());
+        assertThat(statuses).contains(HTTP_OK);
+        int otherStatus = restoreStatus.get() == HTTP_OK ? purgeStatus.get() : restoreStatus.get();
+        assertThat(otherStatus).isIn(HTTP_NOT_FOUND, HTTP_CONFLICT);
+
+        VirtualNode finalDir = virtualNodeMapper.selectById(docsId);
+        VirtualNode finalChild = virtualNodeMapper.selectById(childId);
+        assertThat(finalDir.getStatus()).isIn(VirtualNodeStatus.ACTIVE, VirtualNodeStatus.PURGED);
+        assertThat(finalChild.getStatus()).isEqualTo(finalDir.getStatus());
+    }
+
+    /**
+     * 验证并发移动原父目录期间执行缺省还原时无死锁，且不得错误回退至根目录 {@code /}
+     *
+     * @param tempDir JUnit 临时本地目录
+     * @throws Exception MockMvc、并发或文件 IO 异常
+     */
+    @Test
+    void shouldPreventFalseRootFallbackWhenOriginalParentMovedConcurrently(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("f.txt"), "data", StandardCharsets.UTF_8);
+        long sourceId = createLocalSource(TEST_PREFIX + "race-mv-src", tempDir);
+        long workId = createDirectory(0L, TEST_PREFIX + "race-mv-work");
+        long archiveId = createDirectory(0L, TEST_PREFIX + "race-mv-archive");
+        scanInto(sourceId, workId, 1);
+        long fileId = findActiveNodeId(workId, "f.txt");
+        softDelete(List.of(fileId));
+
+        String restoreBody = objectMapper.writeValueAsString(Map.of("nodeIds", List.of(fileId)));
+        String moveBody = objectMapper.writeValueAsString(Map.of("nodeIds", List.of(workId), "targetParentId", archiveId));
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger restoreStatus = new AtomicInteger();
+        AtomicInteger moveStatus = new AtomicInteger();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+
+        Thread restoreThread = new Thread(
+            () -> runPostConcurrently(RESTORE_API, restoreBody, ready, start, restoreStatus, error),
+            "recycle-rst-race-fb"
+        );
+        Thread moveThread = new Thread(
+            () -> runPatchConcurrently(VFS_API + "/move", moveBody, ready, start, moveStatus, error),
+            "recycle-rst-race-mv"
+        );
+        restoreThread.start();
+        moveThread.start();
+
+        assertThat(ready.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        start.countDown();
+        restoreThread.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+        moveThread.join(TimeUnit.SECONDS.toMillis(CONCURRENCY_TIMEOUT_SECONDS));
+
+        assertThat(restoreThread.isAlive()).isFalse();
+        assertThat(moveThread.isAlive()).isFalse();
+        assertThat(error.get()).isNull();
+        assertThat(moveStatus.get()).isIn(HTTP_OK, HTTP_CONFLICT);
+        assertThat(restoreStatus.get()).isIn(HTTP_OK, HTTP_CONFLICT);
+        assertThat(List.of(moveStatus.get(), restoreStatus.get())).contains(HTTP_OK);
+
+        VirtualNode finalWork = virtualNodeMapper.selectById(workId);
+        VirtualNode finalFile = virtualNodeMapper.selectById(fileId);
+        if (restoreStatus.get() == HTTP_OK) {
+            assertThat(finalFile.getStatus()).isEqualTo(VirtualNodeStatus.ACTIVE);
+            assertThat(finalFile.getParentId()).isEqualTo(workId);
+            if (moveStatus.get() == HTTP_OK) {
+                assertThat(finalWork.getParentId()).isEqualTo(archiveId);
+                assertThat(finalFile.getLogicalPath()).startsWith("/" + TEST_PREFIX + "race-mv-archive/");
+            } else {
+                assertThat(finalWork.getParentId()).isZero();
+                assertThat(finalFile.getLogicalPath()).isEqualTo("/" + TEST_PREFIX + "race-mv-work/f.txt");
+            }
+        } else {
+            assertThat(moveStatus.get()).isEqualTo(HTTP_OK);
+            assertThat(finalWork.getParentId()).isEqualTo(archiveId);
+            assertThat(finalFile.getStatus()).isEqualTo(VirtualNodeStatus.RECYCLED);
+            assertThat(finalFile.getParentId()).isZero();
+        }
+    }
+
+    private void runPostConcurrently(
+        String url,
+        String body,
+        CountDownLatch ready,
+        CountDownLatch start,
+        AtomicInteger statusHolder,
+        AtomicReference<Throwable> errorHolder
+    ) {
+        ready.countDown();
+        try {
+            if (!start.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                errorHolder.compareAndSet(null, new AssertionError("并发测试发令超时"));
+                return;
+            }
+            int code = mockMvc.perform(post(url)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(body))
+                .andReturn().getResponse().getStatus();
+            statusHolder.set(code);
+        } catch (Throwable ex) {
+            errorHolder.compareAndSet(null, ex);
+        }
+    }
+
+    private void runPatchConcurrently(
+        String url,
+        String body,
+        CountDownLatch ready,
+        CountDownLatch start,
+        AtomicInteger statusHolder,
+        AtomicReference<Throwable> errorHolder
+    ) {
+        ready.countDown();
+        try {
+            if (!start.await(CONCURRENCY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                errorHolder.compareAndSet(null, new AssertionError("并发测试发令超时"));
+                return;
+            }
+            int code = mockMvc.perform(patch(url)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content(body))
+                .andReturn().getResponse().getStatus();
+            statusHolder.set(code);
+        } catch (Throwable ex) {
+            errorHolder.compareAndSet(null, ex);
+        }
     }
 
     private void softDelete(List<Long> nodeIds) throws Exception {
