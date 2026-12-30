@@ -13,8 +13,8 @@ import {
 import {ApiError} from '@/api/http'
 import {listSources, type StorageSourceResponse} from '@/api/sources'
 import DedupFunnelOverview from '@/components/dedup/DedupFunnelOverview.vue'
+import DedupGroupListPanel from '@/components/dedup/DedupGroupListPanel.vue'
 import {DEDUP_POLL_INTERVAL_MS} from '@/utils/dedup'
-import {formatBytes} from '@/utils/storageSource'
 
 const MAX_POLL_ERROR_RETRIES = 3
 
@@ -317,14 +317,18 @@ onBeforeUnmount(() => {
         <h2 class="section-title">冗余簇明细与安全清洗</h2>
       </template>
       <p v-if="selectedTask?.status === 'RUNNING'" class="placeholder-copy">
-        任务 #{{ selectedTask.id }} 正在后台扫描中，完成后将展示最新冗余簇统计与对比列表。
+        任务 #{{ selectedTask.id }} 正在后台扫描中，完成后将展示最新冗余簇对比列表。
       </p>
-      <p v-else-if="selectedTask?.status === 'COMPLETED'" class="placeholder-copy">
-        当前任务共识别 {{ selectedTask.duplicateGroups }} 组精确冗余簇，预计可释放
-        {{ formatBytes(selectedTask.reclaimableBytes) }}。冗余簇对比筛选、在线预览与安全清洗面板将在下一切片接入。
+      <p v-else-if="selectedTask?.status === 'FAILED'" class="placeholder-copy">
+        任务 #{{ selectedTask.id }} 执行失败，未生成冗余簇对比结果，请重新发起查重扫描。
       </p>
+      <DedupGroupListPanel
+        v-else-if="selectedTask?.status === 'COMPLETED'"
+        :task-id="selectedTask.id"
+        :sources="sources"
+      />
       <p v-else class="placeholder-copy">
-        完成一次跨源查重扫描后，可在此对比冗余副本并安全移入虚拟回收站。
+        完成一次跨源查重扫描后，可在此对比冗余副本、在线预览并安全移入虚拟回收站。
       </p>
     </el-card>
   </section>
