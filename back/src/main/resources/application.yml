@@ -63,3 +63,11 @@ mcd:
       latency-baseline-ms: 2000
       default-latency-ms: 500
       unknown-capacity-ratio: 0.5
+  dedup:
+    scan:
+      core-pool-size: 1
+      max-pool-size: 1
+      queue-capacity: 0
+      await-termination-seconds: 30
+      source-failure-circuit-threshold: 2
+      max-warning-entries: 20
