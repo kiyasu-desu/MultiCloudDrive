@@ -4,6 +4,7 @@ import com.multiclouddrive.storage.model.HealthStatus;
 import com.multiclouddrive.storage.model.StorageType;
 import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.NoArgsConstructor;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -84,6 +85,7 @@ public interface DashboardOverviewMapper {
     DedupCleanStatsRow selectDedupCleanStats();
     /** 单存储源脱敏容量与纳管物理文件统计投影 */
     @Data
+    @NoArgsConstructor
     @AllArgsConstructor
     class SourceCapacityRow {
         /** 存储源主键 ID */

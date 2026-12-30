@@ -2,6 +2,7 @@ package com.multiclouddrive.dashboard.mapper;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.NoArgsConstructor;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -41,13 +42,19 @@ public interface DashboardTypeDistributionMapper {
         + "AND p.depth &lt; 1024 AND NOT (c.id = ANY(p.visited))"
         + "), active_files AS ("
         + "SELECT LOWER(fo.mime_type) AS normalized_mime, "
-        + "CASE WHEN LENGTH(vn.name) - POSITION('.' IN REVERSE(vn.name)) + 1 &gt; 1 "
-        + "AND LENGTH(vn.name) - POSITION('.' IN REVERSE(vn.name)) + 1 &lt; LENGTH(vn.name) "
-        + "THEN LOWER(SUBSTRING(vn.name FROM LENGTH(vn.name) - POSITION('.' IN REVERSE(vn.name)) + 2)) "
+        + "CASE WHEN trimmed.last_dot_pos &gt; 1 AND trimmed.last_dot_pos &lt; LENGTH(trimmed.trimmed_name) "
+        + "THEN LOWER(SUBSTRING(trimmed.trimmed_name FROM trimmed.last_dot_pos + 1)) "
         + "ELSE '' END AS lower_ext, "
         + "fo.file_size "
         + "FROM virtual_node vn "
         + "INNER JOIN file_object fo ON vn.file_object_id = fo.id "
+        + "CROSS JOIN LATERAL ("
+        + "SELECT trimmed_name, "
+        + "CASE WHEN POSITION('.' IN REVERSE(trimmed_name)) &gt; 0 "
+        + "THEN LENGTH(trimmed_name) - POSITION('.' IN REVERSE(trimmed_name)) + 1 "
+        + "ELSE 0 END AS last_dot_pos "
+        + "FROM (SELECT BTRIM(vn.name, CHR(32) || CHR(9) || CHR(13) || CHR(10)) AS trimmed_name) t"
+        + ") trimmed "
         + "WHERE vn.node_type = 'FILE' AND vn.status = 'ACTIVE' "
         + "AND (vn.parent_id = 0 OR vn.parent_id IN (SELECT id FROM active_dirs)) "
         + "<if test='storageSourceId != null'>AND fo.storage_source_id = #{storageSourceId} </if>"
@@ -61,6 +68,7 @@ public interface DashboardTypeDistributionMapper {
 
     /** 按 MIME 类型与扩展名预聚合的活跃文件统计投影 */
     @Data
+    @NoArgsConstructor
     @AllArgsConstructor
     class MimeExtensionAggregateRow {
 
