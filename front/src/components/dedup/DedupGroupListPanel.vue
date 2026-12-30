@@ -36,7 +36,8 @@ import {
   type DedupGroupSortOption,
   type DedupItemSelectionGuard,
   type DedupPreviewGuard,
-  type DedupSelectionSummary
+  type DedupSelectionSummary,
+  type DedupSmartSelectResult
 } from '@/utils/dedup'
 import {
   NODE_STATUS_META,
@@ -370,9 +371,18 @@ function getSelectionChoiceReason(
   return cleanLocked.value ? '当前正在执行扫描或清理操作，暂不可变更勾选' : undefined
 }
 
-function getGroupCleanItemIds(group: DedupGroupResponse): number[] {
+function resolveGroupCleanSelection(group: DedupGroupResponse): DedupSmartSelectResult {
   const result = selectRecommendedCleanItemIds([group], MAX_DEDUP_CLEAN_BATCH_SIZE)
-  return pruneDedupSelection(result.itemIds, [group])
+  const pruned = pruneDedupSelection(result.itemIds, [group])
+  return {
+    itemIds: pruned,
+    truncatedByLimit: result.truncatedByLimit,
+    skippedByLimitCount: result.skippedByLimitCount
+  }
+}
+
+function getGroupCleanItemIds(group: DedupGroupResponse): number[] {
+  return resolveGroupCleanSelection(group).itemIds
 }
 
 function canCleanGroup(group: DedupGroupResponse): boolean {
@@ -425,10 +435,16 @@ function handleOpenGroupClean(group: DedupGroupResponse) {
     ElMessage.warning('查重扫描执行中，暂不可清理冗余副本')
     return
   }
-  const itemIds = getGroupCleanItemIds(group)
+  const result = resolveGroupCleanSelection(group)
+  const itemIds = result.itemIds
   if (itemIds.length === 0) {
     ElMessage.info('该冗余簇暂无可清理的非推荐活跃副本')
     return
+  }
+  if (result.truncatedByLimit) {
+    ElMessage.warning(
+      `单次批量清理最多支持 ${MAX_DEDUP_CLEAN_BATCH_SIZE} 项，已按上限选取本组前 ${itemIds.length} 项，剩余 ${result.skippedByLimitCount} 项请分批清理`
+    )
   }
   const summary = summarizeDedupSelection(itemIds, [group], MAX_DEDUP_CLEAN_BATCH_SIZE)
   if (!summary.canSubmit) {
@@ -575,8 +591,12 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  const wasBusy = cleanSubmitting.value || undoSubmitting.value
   isUnmounted = true
   clearSearchTimer()
+  if (wasBusy) {
+    emit('clean-busy-change', false)
+  }
 })
 
 defineExpose({
@@ -757,8 +777,13 @@ defineExpose({
     >
       <span class="selection-copy">
         已选 <strong>{{ selectionSummary.selectedCount }}</strong> 项，涉及
-        <strong>{{ selectionSummary.affectedGroupCount }}</strong> 个冗余簇，预计可释放
+        <strong>{{ selectionSummary.affectedGroupCount }}</strong> 个冗余簇，{{
+          selectionSummary.isUpperBoundEstimate ? '至多可释放' : '预计可释放'
+        }}
         <strong>{{ formatBytes(selectionSummary.estimatedReclaimableBytes) }}</strong>
+        <span v-if="selectionSummary.isUpperBoundEstimate">
+          （含共享物理对象，以实际清理核算为准）
+        </span>
         <span v-if="selectionSummary.blockingReason" class="selection-warning">
           · {{ selectionSummary.blockingReason }}
         </span>
@@ -1008,6 +1033,7 @@ defineExpose({
       :selected-count="pendingCleanSummary.selectedCount"
       :affected-group-count="pendingCleanSummary.affectedGroupCount"
       :estimated-reclaimable-bytes="pendingCleanSummary.estimatedReclaimableBytes"
+      :is-upper-bound-estimate="pendingCleanSummary.isUpperBoundEstimate"
       :submitting="cleanSubmitting"
       :disabled="interactionLocked"
       :error="cleanError"

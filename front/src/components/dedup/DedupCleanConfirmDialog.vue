@@ -8,11 +8,13 @@ const props = withDefaults(
     selectedCount: number
     affectedGroupCount: number
     estimatedReclaimableBytes: number
+    isUpperBoundEstimate?: boolean
     submitting?: boolean
     disabled?: boolean
     error?: string
   }>(),
   {
+    isUpperBoundEstimate: false,
     submitting: false,
     disabled: false,
     error: ''
@@ -28,10 +30,22 @@ const dialogTitle = computed(() =>
   props.affectedGroupCount > 1 ? '确认跨组清理冗余副本' : '确认清理冗余副本'
 )
 
+const spaceLabel = computed(() =>
+  props.isUpperBoundEstimate ? '至多可释放' : '预计可释放'
+)
+
+const spaceTileLabel = computed(() =>
+  props.isUpperBoundEstimate ? '至多可释放空间' : '预估可释放空间'
+)
+
+const spaceCaveat = computed(() =>
+  props.isUpperBoundEstimate ? '（含共享物理对象，实际释放空间以清理核算为准）' : ''
+)
+
 const scopeLead = computed(() =>
   props.affectedGroupCount > 1
-    ? `即将跨 ${props.affectedGroupCount} 个冗余簇清理 ${props.selectedCount} 个冗余副本，预计可释放 ${formatBytes(props.estimatedReclaimableBytes)}。`
-    : `即将从单个冗余簇清理 ${props.selectedCount} 个冗余副本，预计可释放 ${formatBytes(props.estimatedReclaimableBytes)}。`
+    ? `即将跨 ${props.affectedGroupCount} 个冗余簇清理 ${props.selectedCount} 个冗余副本，${spaceLabel.value} ${formatBytes(props.estimatedReclaimableBytes)}${spaceCaveat.value}。`
+    : `即将从单个冗余簇清理 ${props.selectedCount} 个冗余副本，${spaceLabel.value} ${formatBytes(props.estimatedReclaimableBytes)}${spaceCaveat.value}。`
 )
 
 function handleVisibleChange(nextVisible: boolean) {
@@ -73,7 +87,7 @@ function handleConfirm() {
         <strong class="tile-value">{{ affectedGroupCount }}</strong>
       </div>
       <div class="clean-summary-tile">
-        <span class="tile-label">预估可释放空间</span>
+        <span class="tile-label">{{ spaceTileLabel }}</span>
         <strong class="tile-value">{{ formatBytes(estimatedReclaimableBytes) }}</strong>
       </div>
     </div>

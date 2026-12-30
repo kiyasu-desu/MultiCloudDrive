@@ -161,7 +161,8 @@ const mountOptions = {
       ElEmpty: ElEmptyStub,
       ElInput: true,
       ElCheckbox: true,
-      ElPagination: true
+      ElPagination: true,
+      VfsPreviewDialog: true
     }
   }
 }
