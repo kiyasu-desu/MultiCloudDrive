@@ -18,7 +18,6 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /** 多云全景监控看板文件类型分布聚合查询服务实现（只读 {@code REPEATABLE_READ} 快照） */
@@ -41,10 +40,6 @@ public class DashboardTypeDistributionServiceImpl implements DashboardTypeDistri
     private static final double PERCENT_ROUNDING_FACTOR = 10.0D;
     /** Top 扩展名最大返回数量 */
     private static final int TOP_EXTENSION_LIMIT = 8;
-    /** 无扩展名场景的空扩展名标识 */
-    private static final String EMPTY_EXTENSION = "";
-    /** 扩展名前导点号 */
-    private static final String EXTENSION_PREFIX = ".";
     /** 扩展名统计数组长度（数量与字节数） */
     private static final int STAT_ENTRY_SIZE = 2;
     /** 扩展名统计数组：数量下标 */
@@ -72,7 +67,7 @@ public class DashboardTypeDistributionServiceImpl implements DashboardTypeDistri
         FileCategory[] categories = FileCategory.values();
         long[] categoryFiles = new long[categories.length];
         long[] categoryBytes = new long[categories.length];
-        Map<String, long[]> extensionStats = new HashMap<>();
+        Map<String, long[]> extensionStats = HashMap.newHashMap(rows == null ? 0 : rows.size());
         long totalFiles = ZERO;
         long totalBytes = ZERO;
         if (rows != null) {
@@ -89,7 +84,7 @@ public class DashboardTypeDistributionServiceImpl implements DashboardTypeDistri
                 categoryBytes[category.ordinal()] += bytes;
                 totalFiles += fileCount;
                 totalBytes += bytes;
-                String extension = normalizeExtension(row.getExtension());
+                String extension = FileCategoryClassifier.normalizeExtension(row.getExtension());
                 long[] stat = extensionStats.computeIfAbsent(extension, key -> new long[STAT_ENTRY_SIZE]);
                 stat[STAT_FILE_COUNT_INDEX] += fileCount;
                 stat[STAT_TOTAL_BYTES_INDEX] += bytes;
@@ -155,14 +150,6 @@ public class DashboardTypeDistributionServiceImpl implements DashboardTypeDistri
         double raw = ((double) part / (double) total) * PERCENT_FACTOR;
         double clamped = Math.min(MAX_PERCENT, Math.max(MIN_PERCENT, raw));
         return Math.round(clamped * PERCENT_ROUNDING_FACTOR) / PERCENT_ROUNDING_FACTOR;
-    }
-
-    private String normalizeExtension(String extension) {
-        if (extension == null || extension.isBlank()) {
-            return EMPTY_EXTENSION;
-        }
-        String normalized = extension.trim().toLowerCase(Locale.ROOT);
-        return normalized.startsWith(EXTENSION_PREFIX) ? normalized.substring(EXTENSION_PREFIX.length()) : normalized;
     }
 
 }

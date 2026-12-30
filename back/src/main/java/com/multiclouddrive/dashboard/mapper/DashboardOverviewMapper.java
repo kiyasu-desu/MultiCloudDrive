@@ -6,7 +6,6 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.apache.ibatis.annotations.Mapper;
-import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import java.time.Instant;
 import java.util.List;
@@ -30,15 +29,6 @@ public interface DashboardOverviewMapper {
         + " ON fo_agg.storage_source_id = ss.id "
         + "ORDER BY ss.priority_weight DESC, ss.id ASC")
     List<SourceCapacityRow> selectSourceCapacities();
-
-    /**
-     * 按主键查询脱敏存储源名称（不读取密文配置与基准路径）
-     *
-     * @param id 存储源主键 ID
-     * @return 存储源名称，不存在时返回 {@code null}
-     */
-    @Select("SELECT name FROM storage_source WHERE id = #{id}")
-    String selectSourceNameById(@Param("id") Long id);
 
     /**
      * 聚合活跃可达虚拟文件/目录、纳管物理对象与虚拟回收站空间统计

@@ -23,8 +23,11 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 多云全景监控总览聚合查询服务实现（只读 {@code REPEATABLE_READ} 快照，保障多方统计口径一致）
@@ -52,9 +55,10 @@ public class DashboardOverviewServiceImpl implements DashboardOverviewService {
 
     @Override
     public DashboardOverviewResponse getOverview() {
-        Instant generatedAt = Instant.now();
+        Instant generatedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
         List<SourceCapacityRow> rows = dashboardOverviewMapper.selectSourceCapacities();
         List<SourceCapacity> sources = new ArrayList<>(rows == null ? 0 : rows.size());
+        Map<Long, String> sourceNameById = HashMap.newHashMap(rows == null ? 0 : rows.size());
         long knownTotal = ZERO;
         long knownUsed = ZERO;
         long totalUsed = ZERO;
@@ -73,6 +77,9 @@ public class DashboardOverviewServiceImpl implements DashboardOverviewService {
                 }
                 SourceCapacity capacity = toSourceCapacity(row);
                 sources.add(capacity);
+                if (row.getId() != null) {
+                    sourceNameById.put(row.getId(), row.getName());
+                }
                 totalSources++;
                 totalUsed += capacity.usedBytes();
                 totalManaged += capacity.managedFileBytes();
@@ -101,7 +108,7 @@ public class DashboardOverviewServiceImpl implements DashboardOverviewService {
         );
         HealthCounts healthCounts = new HealthCounts(online, degraded, offline, unverified, disabled, totalSources);
         StorageStats storageStats = toStorageStats(dashboardOverviewMapper.selectStorageStats());
-        DedupSummary dedupSummary = buildDedupSummary();
+        DedupSummary dedupSummary = buildDedupSummary(sourceNameById);
         return new DashboardOverviewResponse(
             generatedAt, capacitySummary, healthCounts, storageStats, dedupSummary, List.copyOf(sources)
         );
@@ -145,7 +152,7 @@ public class DashboardOverviewServiceImpl implements DashboardOverviewService {
         );
     }
 
-    private DedupSummary buildDedupSummary() {
+    private DedupSummary buildDedupSummary(Map<Long, String> sourceNameById) {
         boolean hasRunningTask = dedupTaskMapper.countRunningTasks() > ZERO;
         DedupTask latestTask = dedupTaskMapper.selectLatestByStatus(DedupTaskStatus.COMPLETED);
         LatestCompletedTask latestBrief = null;
@@ -154,10 +161,12 @@ public class DashboardOverviewServiceImpl implements DashboardOverviewService {
         long pendingGroups = ZERO;
         long resolvedGroups = ZERO;
         if (latestTask != null) {
+            String scopeSourceName = latestTask.getScopeSourceId() == null
+                ? null : sourceNameById.get(latestTask.getScopeSourceId());
             latestBrief = new LatestCompletedTask(
                 latestTask.getId(),
                 latestTask.getScopeSourceId(),
-                resolveSourceName(latestTask.getScopeSourceId()),
+                scopeSourceName,
                 latestTask.getStatus(),
                 numberOrZero(latestTask.getScannedFiles()),
                 numberOrZero(latestTask.getDuplicateGroups()),
@@ -190,10 +199,6 @@ public class DashboardOverviewServiceImpl implements DashboardOverviewService {
             cleanBatchCount,
             cleanItemCount
         );
-    }
-
-    private String resolveSourceName(Long scopeSourceId) {
-        return scopeSourceId == null ? null : dashboardOverviewMapper.selectSourceNameById(scopeSourceId);
     }
 
     private Double computeUsagePercent(long usedBytes, long totalBytes) {

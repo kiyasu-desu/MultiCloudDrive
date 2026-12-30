@@ -86,8 +86,15 @@ public class DashboardHealthTrendServiceImpl implements DashboardHealthTrendServ
                 trendWindow.getCode(), from, to, resolvedLimit, thresholdMs, List.of()
             );
         }
-        Map<Long, List<HealthTrendPoint>> pointsBySourceId =
-            loadPointsBySourceId(from, to, storageSourceId, resolvedLimit);
+        int sourcesWithSamples = 0;
+        for (TrendSourceSummaryRow summary : summaries) {
+            if (summary != null && numberOrZero(summary.getTotalSampleCount()) > ZERO) {
+                sourcesWithSamples++;
+            }
+        }
+        Map<Long, List<HealthTrendPoint>> pointsBySourceId = sourcesWithSamples > 0
+            ? loadPointsBySourceId(from, to, storageSourceId, resolvedLimit, sourcesWithSamples)
+            : Map.of();
         List<SourceHealthSeries> series = new ArrayList<>(summaries.size());
         for (TrendSourceSummaryRow summary : summaries) {
             if (summary == null) {
@@ -132,7 +139,7 @@ public class DashboardHealthTrendServiceImpl implements DashboardHealthTrendServ
     }
 
     private Map<Long, List<HealthTrendPoint>> loadPointsBySourceId(
-        Instant from, Instant to, Long storageSourceId, int limitPerSource
+        Instant from, Instant to, Long storageSourceId, int limitPerSource, int expectedSourceCount
     ) {
         List<TrendPointRow> rows = dashboardHealthTrendMapper.selectLimitedTrendPoints(
             from, to, storageSourceId, limitPerSource
@@ -140,7 +147,7 @@ public class DashboardHealthTrendServiceImpl implements DashboardHealthTrendServ
         if (rows == null || rows.isEmpty()) {
             return Map.of();
         }
-        Map<Long, List<HealthTrendPoint>> grouped = new LinkedHashMap<>();
+        Map<Long, List<HealthTrendPoint>> grouped = LinkedHashMap.newLinkedHashMap(expectedSourceCount);
         for (TrendPointRow row : rows) {
             if (row == null || row.getStorageSourceId() == null) {
                 continue;
@@ -152,7 +159,7 @@ public class DashboardHealthTrendServiceImpl implements DashboardHealthTrendServ
                 numberOrZero(row.getUsedBytes())
             ));
         }
-        Map<Long, List<HealthTrendPoint>> result = new HashMap<>(grouped.size());
+        Map<Long, List<HealthTrendPoint>> result = HashMap.newHashMap(grouped.size());
         Comparator<HealthTrendPoint> ascending = Comparator.comparing(
             HealthTrendPoint::sampledAt, Comparator.nullsLast(Comparator.naturalOrder())
         );

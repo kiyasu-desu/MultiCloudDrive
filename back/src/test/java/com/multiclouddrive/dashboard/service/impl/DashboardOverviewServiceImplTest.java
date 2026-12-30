@@ -58,13 +58,13 @@ class DashboardOverviewServiceImplTest {
         when(dedupTaskMapper.selectLatestByStatus(DedupTaskStatus.COMPLETED)).thenReturn(null);
         DashboardOverviewResponse resp = service.getOverview();
         assertThat(resp.generatedAt()).isNotNull();
+        assertThat(resp.generatedAt().getNano() % 1_000).isZero();
         assertThat(resp.sources()).isEmpty();
         assertThat(resp.capacitySummary()).isEqualTo(new CapacitySummary(0, 0, 0, 0, null, 0));
         assertThat(resp.healthCounts()).isEqualTo(new HealthCounts(0, 0, 0, 0, 0, 0));
         assertThat(resp.storageStats()).isEqualTo(new StorageStats(0, 0, 0, 0, 0, 0));
         assertThat(resp.dedupSummary()).isEqualTo(new DedupSummary(false, null, 0, 0, 0, 0, 0, 0, 0));
         verify(dedupGroupMapper, never()).selectTaskGroupSummary(any());
-        verify(dashboardOverviewMapper, never()).selectSourceNameById(any());
     }
 
     /** 验证单源容量水位边界（未设配额、超配额）、五态健康计数、运行中任务与无历史完成任务 */
@@ -141,7 +141,9 @@ class DashboardOverviewServiceImplTest {
     /** 验证最新已完成查重任务与冗余簇实时汇总同源对账，并计算已治理可释放空间 */
     @Test
     void shouldAggregateLatestCompletedTaskAndResolvedReclaimableBytes() {
-        when(dashboardOverviewMapper.selectSourceCapacities()).thenReturn(List.of());
+        when(dashboardOverviewMapper.selectSourceCapacities()).thenReturn(List.of(
+            sourceRow(9L, "主仓", 1000L, 100L, 1L, 100L, 50, HealthStatus.ONLINE)
+        ));
         when(dashboardOverviewMapper.selectStorageStats()).thenReturn(new StorageStatsRow());
         DedupCleanStatsRow clean = new DedupCleanStatsRow();
         clean.setCleanBatchCount(3L);
@@ -160,7 +162,6 @@ class DashboardOverviewServiceImplTest {
         task.setStartedAt(startedAt);
         task.setFinishedAt(finishedAt);
         when(dedupTaskMapper.selectLatestByStatus(DedupTaskStatus.COMPLETED)).thenReturn(task);
-        when(dashboardOverviewMapper.selectSourceNameById(9L)).thenReturn("主仓");
         TaskSummaryRow summary = new TaskSummaryRow();
         summary.setTotalGroups(4);
         summary.setPendingGroups(2);
@@ -168,11 +169,39 @@ class DashboardOverviewServiceImplTest {
         summary.setInitialReclaimableBytes(7000L);
         summary.setRemainingReclaimableBytes(1000L);
         when(dedupGroupMapper.selectTaskGroupSummary(77L)).thenReturn(summary);
-        DashboardOverviewResponse.DedupSummary dedup = service.getOverview().dedupSummary();
+        DashboardOverviewResponse resp = service.getOverview();
+        assertThat(resp.generatedAt().getNano() % 1_000).isZero();
+        DashboardOverviewResponse.DedupSummary dedup = resp.dedupSummary();
         LatestCompletedTask expectedTask = new LatestCompletedTask(
             77L, 9L, "主仓", DedupTaskStatus.COMPLETED, 12, 4, 7000, startedAt, finishedAt
         );
         assertThat(dedup).isEqualTo(new DedupSummary(false, expectedTask, 7000, 1000, 6000, 2, 2, 3, 9));
+    }
+
+    /** 验证历史查重任务的 scopeSourceId 未命中当前源映射时名称安全回退为 null */
+    @Test
+    void shouldFallbackScopeSourceNameToNullWhenSourceMissing() {
+        when(dashboardOverviewMapper.selectSourceCapacities()).thenReturn(List.of());
+        when(dashboardOverviewMapper.selectStorageStats()).thenReturn(new StorageStatsRow());
+        when(dashboardOverviewMapper.selectDedupCleanStats()).thenReturn(null);
+        when(dedupTaskMapper.countRunningTasks()).thenReturn(0L);
+        Instant startedAt = Instant.parse("2026-12-30T08:00:00Z");
+        Instant finishedAt = Instant.parse("2026-12-30T08:01:00Z");
+        DedupTask task = new DedupTask();
+        task.setId(88L);
+        task.setScopeSourceId(404L);
+        task.setStatus(DedupTaskStatus.COMPLETED);
+        task.setScannedFiles(5);
+        task.setDuplicateGroups(1);
+        task.setReclaimableBytes(100L);
+        task.setStartedAt(startedAt);
+        task.setFinishedAt(finishedAt);
+        when(dedupTaskMapper.selectLatestByStatus(DedupTaskStatus.COMPLETED)).thenReturn(task);
+        when(dedupGroupMapper.selectTaskGroupSummary(88L)).thenReturn(null);
+        LatestCompletedTask latest = service.getOverview().dedupSummary().latestCompletedTask();
+        assertThat(latest).isNotNull();
+        assertThat(latest.scopeSourceId()).isEqualTo(404L);
+        assertThat(latest.scopeSourceName()).isNull();
     }
 
     private SourceCapacityRow sourceRow(Long id, String name, Long totalBytes, Long usedBytes, Long fileCount,

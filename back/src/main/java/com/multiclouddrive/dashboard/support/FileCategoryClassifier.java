@@ -42,10 +42,12 @@ public final class FileCategoryClassifier {
         "application/x-yaml", "text/yaml", "text/x-c", "text/x-c++", "text/x-csharp", "text/x-php",
         "text/x-ruby", "text/x-shellscript", "application/x-sh", "application/toml"
     );
+    /** 扩展名分类映射表初始容量 */
+    private static final int INITIAL_EXTENSION_MAP_CAPACITY = 128;
     /** 压缩归档类 MIME 集合 */
     private static final Set<String> ARCHIVE_MIMES = Set.of(
-        "application/zip", "application/gzip", "application/x-gzip", "application/x-tar",
-        "application/x-7z-compressed", "application/vnd.rar", "application/x-rar-compressed",
+        "application/zip", "application/x-zip-compressed", "application/gzip", "application/x-gzip",
+        "application/x-tar", "application/x-7z-compressed", "application/vnd.rar", "application/x-rar-compressed",
         "application/x-bzip2", "application/x-xz", "application/zstd", "application/java-archive"
     );
     /** 扩展名到语义分类的映射表 */
@@ -113,7 +115,13 @@ public final class FileCategoryClassifier {
         return base.trim().toLowerCase(Locale.ROOT);
     }
 
-    private static String normalizeExtension(String extension) {
+    /**
+     * 规范化扩展名：去除首尾空白、转为小写并剥离单个前导点号
+     *
+     * @param extension 原始扩展名（可空，可带前导点号）
+     * @return 小写无前导点扩展名；为空或空白时返回空字符串
+     */
+    public static String normalizeExtension(String extension) {
         if (extension == null || extension.isBlank()) {
             return EMPTY;
         }
@@ -151,7 +159,7 @@ public final class FileCategoryClassifier {
     }
 
     private static Map<String, FileCategory> buildExtensionCategories() {
-        Map<String, FileCategory> categories = new HashMap<>();
+        Map<String, FileCategory> categories = HashMap.newHashMap(INITIAL_EXTENSION_MAP_CAPACITY);
         register(categories, FileCategory.DOCUMENT, Set.of(
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "markdown", "csv", "tsv",
             "rtf", "odt", "ods", "odp", "pages", "numbers", "key", "epub", "mobi", "log"

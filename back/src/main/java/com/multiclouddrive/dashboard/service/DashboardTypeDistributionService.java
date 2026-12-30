@@ -10,6 +10,7 @@ public interface DashboardTypeDistributionService {
      *
      * @param storageSourceId 可选限定的存储源 ID（为空表示全平台）
      * @return 文件类型分布脱敏响应
+     * @throws com.multiclouddrive.common.exception.BusinessException 存储源 ID 非法（400）或指定存储源不存在（404）时抛出
      */
     DashboardTypeDistributionResponse getTypeDistribution(Long storageSourceId);
 }
