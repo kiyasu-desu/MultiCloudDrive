@@ -477,6 +477,99 @@ class DedupHashLoaderImplTest {
             .isInstanceOf(IllegalArgumentException.class);
     }
 
+    /**
+     * 验证远端读取 I/O 正常完成但触发内容漂移时仍会清零连续 {@code 503} 计数，避免误熔断
+     */
+    @Test
+    void shouldResetFailureStreakWhenCompletedReadDetectsContentDrift() {
+        stubOnlineSource();
+        LoadContext context = LoadContext.withThreshold(2);
+
+        // 场景 A：503 -> L2 大文件短读（完成传输但漂移）-> 503，不应误熔断
+        doThrow(StorageException.unavailable("transient"))
+            .when(storageAdapter).openStream(storageConfig, SECRET_OBJECT_KEY);
+        assertThat(loader.ensureQuickHash(
+            new TargetObject(1L, SOURCE_ID, SECRET_OBJECT_KEY, 512L, null, null), context
+        ).status()).isEqualTo(Status.SKIPPED_REMOTE_ERROR);
+        assertThat(context.getConsecutiveFailureCount(SOURCE_ID)).isEqualTo(1);
+
+        doReturn(new TrackingInputStream(deterministicBytes(2048, 11L)))
+            .when(storageAdapter).openRangeStream(storageConfig, SECRET_OBJECT_KEY, 0L, 4095L);
+        assertThat(loader.ensureQuickHash(
+            new TargetObject(2L, SOURCE_ID, SECRET_OBJECT_KEY, 9000L, null, null), context
+        ).status()).isEqualTo(Status.SKIPPED_CONTENT_DRIFT);
+        assertThat(context.getConsecutiveFailureCount(SOURCE_ID)).isZero();
+
+        assertThat(loader.ensureQuickHash(
+            new TargetObject(3L, SOURCE_ID, SECRET_OBJECT_KEY, 512L, null, null), context
+        ).status()).isEqualTo(Status.SKIPPED_REMOTE_ERROR);
+        assertThat(context.getConsecutiveFailureCount(SOURCE_ID)).isEqualTo(1);
+        assertThat(context.isCircuitOpen(SOURCE_ID)).isFalse();
+
+        // 场景 B：当前连续计数为 1，L3 正常读完但发生长度漂移，同样应清零连续计数
+        doReturn(new TrackingInputStream(deterministicBytes(1000, 12L)))
+            .when(storageAdapter).openStream(storageConfig, SECRET_OBJECT_KEY);
+        assertThat(loader.ensureSha256(
+            new TargetObject(4L, SOURCE_ID, SECRET_OBJECT_KEY, 2000L, null, null), context
+        ).status()).isEqualTo(Status.SKIPPED_CONTENT_DRIFT);
+        assertThat(context.getConsecutiveFailureCount(SOURCE_ID)).isZero();
+        assertThat(context.isCircuitOpen(SOURCE_ID)).isFalse();
+    }
+
+    /**
+     * 验证小文件缺失 {@code quick_hash} 但已有 {@code sha256} 时，同长篡改会判定为漂移且零写库
+     *
+     * @throws IOException 计算预期哈希异常
+     */
+    @Test
+    void shouldDetectDriftWhenSmallFileComputedShaDiffersFromStoredSha256() throws IOException {
+        stubOnlineSource();
+        LoadContext context = LoadContext.withDefaultThreshold();
+        byte[] original = deterministicBytes(512, 21L);
+        FileHashResult expectedOriginal = FileHashSupport.computeDualHash(new ByteArrayInputStream(original));
+        byte[] tampered = original.clone();
+        tampered[0] ^= 0x01;
+
+        TrackingInputStream tamperedStream = new TrackingInputStream(tampered);
+        doReturn(tamperedStream).when(storageAdapter).openStream(storageConfig, SECRET_OBJECT_KEY);
+
+        HashLoadOutcome outcome = loader.ensureQuickHash(
+            new TargetObject(FILE_OBJECT_ID, SOURCE_ID, SECRET_OBJECT_KEY, original.length, null, expectedOriginal.sha256()),
+            context
+        );
+
+        assertThat(outcome.status()).isEqualTo(Status.SKIPPED_CONTENT_DRIFT);
+        assertThat(outcome.isSuccess()).isFalse();
+        assertThat(tamperedStream.closed.get()).isTrue();
+        verify(storageSourceMapper, never()).update(eq(null), any());
+        verifyNoInteractions(fileObjectMapper);
+    }
+
+    /**
+     * 验证非 Range 的 {@code openStream} 抛出 {@code BAD_REQUEST} 时归类为远端/配置错误而非内容漂移
+     */
+    @Test
+    void shouldClassifyOpenStreamBadRequestAsRemoteErrorInsteadOfContentDrift() {
+        stubOnlineSource();
+        LoadContext context = LoadContext.withDefaultThreshold();
+        doThrow(StorageException.badRequest("invalid bucket config"))
+            .when(storageAdapter).openStream(storageConfig, SECRET_OBJECT_KEY);
+
+        HashLoadOutcome smallL2 = loader.ensureQuickHash(
+            new TargetObject(1L, SOURCE_ID, SECRET_OBJECT_KEY, 512L, null, null), context
+        );
+        HashLoadOutcome largeL3 = loader.ensureSha256(
+            new TargetObject(2L, SOURCE_ID, SECRET_OBJECT_KEY, 12000L, null, null), context
+        );
+
+        assertThat(smallL2.status()).isEqualTo(Status.SKIPPED_REMOTE_ERROR);
+        assertThat(largeL3.status()).isEqualTo(Status.SKIPPED_REMOTE_ERROR);
+        assertThat(context.getConsecutiveFailureCount(SOURCE_ID)).isZero();
+        assertThat(context.isCircuitOpen(SOURCE_ID)).isFalse();
+        verify(storageSourceMapper, never()).update(eq(null), any());
+        verifyNoInteractions(fileObjectMapper);
+    }
+
     private void stubOnlineSource() {
         StorageSource online = buildSource(SOURCE_ID, HealthStatus.ONLINE);
         when(storageSourceMapper.selectById(SOURCE_ID)).thenReturn(online);

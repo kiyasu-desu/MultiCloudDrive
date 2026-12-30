@@ -140,6 +140,7 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
         byte[] buffer = new byte[expectedLength + EXTRA_PROBE_BYTE];
         try (InputStream in = prepared.adapter().openStream(prepared.config(), target.objectKey())) {
             int bytesRead = readUpTo(in, buffer, buffer.length);
+            context.recordRemoteReadSuccess(target.storageSourceId());
             if (bytesRead != expectedLength) {
                 log.warn("L2 小文件实际长度与库内记录不一致，已跳过: fileObjectId={}, sourceId={}, expected={}, actual={}",
                     target.fileObjectId(), target.storageSourceId(), expectedLength, bytesRead);
@@ -154,11 +155,13 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
                 shaDigest.update(buffer, 0, expectedLength);
             }
             String sha256 = FileHashSupport.toLowerHex(shaDigest.digest());
-            context.recordRemoteReadSuccess(target.storageSourceId());
+            if (hasText(target.existingSha256()) && !target.existingSha256().equals(sha256)) {
+                return contentDriftOutcome(target, "小文件单流双算校验 sha256 发生漂移");
+            }
             fileObjectMapper.updateDualHashIfAbsent(target.fileObjectId(), quickHash, sha256, nowMicros());
             return HashLoadOutcome.loaded(quickHash, sha256, target.storageSourceId());
         } catch (StorageException ex) {
-            return handleStorageException(target, context, ex);
+            return handleStorageException(target, context, ex, false);
         } catch (IOException ex) {
             return handleUnavailableIo(target, context, ex);
         }
@@ -174,23 +177,26 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
             try (InputStream headStream = prepared.adapter().openRangeStream(
                 prepared.config(), target.objectKey(), ZERO_BYTES, HEAD_SEGMENT_END
             )) {
-                if (readUpTo(headStream, head, head.length) != head.length) {
+                int headRead = readUpTo(headStream, head, head.length);
+                context.recordRemoteReadSuccess(target.storageSourceId());
+                if (headRead != head.length) {
                     return contentDriftOutcome(target, "头部 4 KB 分片不足");
                 }
             }
             try (InputStream tailStream = prepared.adapter().openRangeStream(
                 prepared.config(), target.objectKey(), tailStart, tailEnd
             )) {
-                if (readUpTo(tailStream, tail, tail.length) != tail.length) {
+                int tailRead = readUpTo(tailStream, tail, tail.length);
+                context.recordRemoteReadSuccess(target.storageSourceId());
+                if (tailRead != tail.length) {
                     return contentDriftOutcome(target, "尾部 4 KB 分片不足");
                 }
             }
             String quickHash = FileHashSupport.computeQuickHashFromSegments(head, tail, fileSize);
-            context.recordRemoteReadSuccess(target.storageSourceId());
             fileObjectMapper.updateQuickHashIfAbsent(target.fileObjectId(), quickHash, nowMicros());
             return HashLoadOutcome.loaded(quickHash, null, target.storageSourceId());
         } catch (StorageException ex) {
-            return handleStorageException(target, context, ex);
+            return handleStorageException(target, context, ex, true);
         } catch (IOException ex) {
             return handleUnavailableIo(target, context, ex);
         }
@@ -204,9 +210,11 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
             int readCount;
             while ((readCount = hashingStream.read(buffer)) != EOF) {
                 if (readCount > 0 && hashingStream.getBytesRead() > fileSize) {
+                    context.recordRemoteReadSuccess(target.storageSourceId());
                     return contentDriftOutcome(target, "实际读取长度超出记录");
                 }
             }
+            context.recordRemoteReadSuccess(target.storageSourceId());
             FileHashResult result = hashingStream.finish();
             if (result.bytesRead() != fileSize) {
                 return contentDriftOutcome(target, "实际字节长度与记录不一致");
@@ -214,7 +222,6 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
             if (hasText(target.existingQuickHash()) && !target.existingQuickHash().equals(result.quickHash())) {
                 return contentDriftOutcome(target, "全量流校验 quick_hash 发生漂移");
             }
-            context.recordRemoteReadSuccess(target.storageSourceId());
             Instant now = nowMicros();
             if (hasText(target.existingQuickHash())) {
                 fileObjectMapper.updateSha256IfAbsent(target.fileObjectId(), result.sha256(), now);
@@ -225,7 +232,7 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
             }
             return HashLoadOutcome.loaded(result.quickHash(), result.sha256(), target.storageSourceId());
         } catch (StorageException ex) {
-            return handleStorageException(target, context, ex);
+            return handleStorageException(target, context, ex, false);
         } catch (IOException ex) {
             return handleUnavailableIo(target, context, ex);
         }
@@ -294,7 +301,12 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
         return decrypted;
     }
 
-    private HashLoadOutcome handleStorageException(TargetObject target, LoadContext context, StorageException ex) {
+    private HashLoadOutcome handleStorageException(
+        TargetObject target,
+        LoadContext context,
+        StorageException ex,
+        boolean rangeRead
+    ) {
         Long sourceId = target.storageSourceId();
         ErrorCode code = ex.getErrorCode();
         if (code == ErrorCode.NOT_FOUND) {
@@ -305,7 +317,7 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
                 "存储源 #" + sourceId + " 上物理文件不存在(404)，已跳过"
             );
         }
-        if (code == ErrorCode.BAD_REQUEST || code == ErrorCode.RANGE_NOT_SATISFIABLE) {
+        if (rangeRead && (code == ErrorCode.BAD_REQUEST || code == ErrorCode.RANGE_NOT_SATISFIABLE)) {
             return contentDriftOutcome(target, "分片读取区间越界或文件已被截断");
         }
         if (code == ErrorCode.STORAGE_UNAVAILABLE) {
