@@ -155,6 +155,45 @@ class DedupCleanServiceImplTest {
         verify(dedupGroupItemMapper).updateActionStatusByIds(eq(List.of(4L)), eq(DedupItemActionStatus.KEPT));
     }
 
+    /**
+     * 验证兄弟节点在等锁期间被并发迁入未锁定活跃父目录时抛 409，避免误标幸存者 KEPT；
+     * 以及多活幸存项存在遗留 KEPT 状态时顺带复位为 PENDING
+     */
+    @Test
+    void shouldRejectUnlockedActiveAncestorAndResetStaleSurvivorStatus() {
+        DedupGroupItem a1 = item(1L, 10L, 101L);
+        DedupGroupItem a2 = item(2L, 10L, 102L);
+        DedupGroupItem a3 = item(3L, 10L, 103L);
+        a1.setActionStatus(DedupItemActionStatus.KEPT);
+
+        VirtualNode movedSibling = fileNode(101L, 1001L, VirtualNodeStatus.ACTIVE);
+        movedSibling.setParentId(900L);
+        VirtualNode unlockedDir = new VirtualNode();
+        unlockedDir.setId(900L);
+        unlockedDir.setParentId(0L);
+        unlockedDir.setNodeType(VirtualNodeType.DIR);
+        unlockedDir.setStatus(VirtualNodeStatus.ACTIVE);
+
+        when(dedupGroupItemMapper.selectByIds(List.of(2L))).thenReturn(List.of(a2));
+        when(dedupGroupMapper.selectByIds(any())).thenReturn(List.of(group(10L, 9L, 1000L)));
+        when(dedupGroupItemMapper.selectByGroupIds(any())).thenReturn(List.of(a1, a2, a3));
+        when(virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(any(), isNull())).thenReturn(List.of(
+            movedSibling, fileNode(102L, 1002L, VirtualNodeStatus.ACTIVE), fileNode(103L, 1003L, VirtualNodeStatus.ACTIVE)
+        ));
+        when(dedupGroupItemMapper.selectByGroupIdsForUpdate(any())).thenReturn(List.of(a1, a2, a3));
+        when(virtualNodeMapper.selectById(900L)).thenReturn(unlockedDir);
+
+        assertThatThrownBy(() -> service.cleanItems(new DedupCleanRequest(List.of(2L))))
+            .isInstanceOf(BusinessException.class).extracting("errorCode").isEqualTo(ErrorCode.CONFLICT);
+        verify(recycleSoftDeleteService, never()).softDeleteNodes(any(), any());
+
+        movedSibling.setParentId(0L);
+        when(recycleSoftDeleteService.softDeleteNodes(List.of(102L), OperationType.DEDUP_CLEAN))
+            .thenReturn(new RecycleSoftDeleteResponse("batch-reset", 1, 0));
+        service.cleanItems(new DedupCleanRequest(List.of(2L)));
+        verify(dedupGroupItemMapper).updateActionStatusByIds(List.of(1L), DedupItemActionStatus.PENDING);
+    }
+
     private DedupGroupItem item(Long id, Long groupId, Long nodeId) {
         DedupGroupItem i = new DedupGroupItem();
         i.setId(id);
