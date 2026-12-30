@@ -27,11 +27,13 @@ const props = withDefaults(
     selectedTaskId: number | null
     hasRunningTask: boolean
     startingScan: boolean
+    mutationBusy?: boolean
     loadingTasks: boolean
     sourcesLoadError?: string
     pollError?: string
   }>(),
   {
+    mutationBusy: false,
     sourcesLoadError: '',
     pollError: ''
   }
@@ -46,10 +48,18 @@ const emit = defineEmits<{
 
 const metrics = computed(() => computeDedupFunnelMetrics(props.task))
 const taskStatusMeta = computed(() => getDedupTaskStatusMeta(props.task?.status))
+const isRunning = computed(() => props.task?.status === 'RUNNING')
 const scopeSelectValue = computed<string | number>(() =>
   props.selectedScopeSourceId == null ? ALL_SCOPE_VALUE : props.selectedScopeSourceId
 )
-const scanDisabled = computed(() => props.hasRunningTask || props.startingScan)
+const scanDisabled = computed(
+  () =>
+    props.hasRunningTask ||
+    props.startingScan ||
+    props.mutationBusy ||
+    (props.loadingTasks && props.tasks.length === 0)
+)
+const controlsLocked = computed(() => props.mutationBusy || props.startingScan)
 
 function formatSourceOptionLabel(source: StorageSourceResponse): string {
   const typeLabel = getStorageTypeShortLabel(source.sourceType)
@@ -125,7 +135,7 @@ function handleTaskChange(value: string | number) {
             aria-label="切换历史查重任务"
             placeholder="暂无历史任务"
             class="task-select"
-            :disabled="loadingTasks || tasks.length === 0"
+            :disabled="loadingTasks || tasks.length === 0 || controlsLocked"
             @update:model-value="handleTaskChange"
           >
             <el-option
@@ -140,6 +150,7 @@ function handleTaskChange(value: string | number) {
             native-type="button"
             :icon="Refresh"
             :loading="loadingTasks"
+            :disabled="controlsLocked"
             @click="emit('refresh')"
           >
             刷新状态
@@ -170,8 +181,10 @@ function handleTaskChange(value: string | number) {
         <div class="running-copy">
           <strong>任务 #{{ task.id }} 正在执行三级漏斗查重</strong>
           <span class="running-stats">
-            范围：{{ formatDedupTaskScopeLabel(task) }} · 已扫描 {{ metrics.scannedFiles }} ·
-            L1 候选 {{ metrics.l1Candidates }} · L2 候选 {{ metrics.l2Candidates }}
+            范围：{{ formatDedupTaskScopeLabel(task) }} ·
+            {{ metrics.l1Completed ? `已扫描 ${metrics.scannedFiles}` : '正在扫描活跃文件…' }} ·
+            {{ metrics.l1Completed ? `L1 候选 ${metrics.l1Candidates}` : 'L1 初筛中…' }} ·
+            {{ metrics.l2Completed ? `L2 候选 ${metrics.l2Candidates}` : 'L2 计算中…' }}
           </span>
         </div>
         <progress class="scan-progress" aria-label="跨源查重扫描进行中" />
@@ -212,23 +225,43 @@ function handleTaskChange(value: string | number) {
         <div class="kpi-strip">
           <div class="kpi-tile">
             <div class="kpi-label">扫描活跃文件</div>
-            <div class="kpi-value">{{ metrics.scannedFiles }}</div>
+            <div class="kpi-value">{{ metrics.l1Completed ? metrics.scannedFiles : '--' }}</div>
             <div class="kpi-hint">仅含 ACTIVE 且体积 &gt; 0</div>
           </div>
           <div class="kpi-tile">
             <div class="kpi-label">命中冗余簇</div>
-            <div class="kpi-value">{{ metrics.duplicateGroups }}</div>
-            <div class="kpi-hint">全量 SHA-256 精确核验</div>
+            <div class="kpi-value">{{ metrics.l3Completed ? metrics.duplicateGroups : '--' }}</div>
+            <div class="kpi-hint">
+              {{
+                metrics.l3Completed
+                  ? '全量 SHA-256 精确核验'
+                  : isRunning
+                    ? '等待 L3 精确核验完成'
+                    : '任务未完成，无统计结果'
+              }}
+            </div>
           </div>
           <div class="kpi-tile">
             <div class="kpi-label">预计可释放空间</div>
-            <div class="kpi-value">{{ formatBytes(metrics.reclaimableBytes) }}</div>
+            <div class="kpi-value">
+              {{ metrics.l3Completed ? formatBytes(metrics.reclaimableBytes) : '--' }}
+            </div>
             <div class="kpi-hint">按物理对象去重核算</div>
           </div>
           <div class="kpi-tile">
             <div class="kpi-label">L3 前总过滤率</div>
-            <div class="kpi-value">{{ metrics.overallPreL3FilterRate }}%</div>
-            <div class="kpi-hint">已跳过对应全量哈希 I/O</div>
+            <div class="kpi-value">
+              {{ metrics.l2Completed ? `${metrics.overallPreL3FilterRate}%` : '--' }}
+            </div>
+            <div class="kpi-hint">
+              {{
+                metrics.l2Completed
+                  ? '已跳过对应全量哈希 I/O'
+                  : isRunning
+                    ? '等待 L2 分段快哈希完成'
+                    : 'L2 阶段未完成'
+              }}
+            </div>
           </div>
         </div>
 
@@ -238,16 +271,29 @@ function handleTaskChange(value: string | number) {
               <span class="stage-badge">L1</span>
               <h3 class="stage-title">文件大小初筛</h3>
             </div>
-            <p class="stage-flow">{{ metrics.scannedFiles }} → {{ metrics.l1Candidates }} 个候选</p>
-            <p class="stage-detail">
-              已过滤 {{ metrics.l1FilteredCount }} 个唯一大小文件（过滤率 {{ metrics.l1FilterRate }}%）
-            </p>
-            <progress
-              class="stage-progress"
-              :value="metrics.l1RetentionPercent"
-              max="100"
-              :aria-label="`L1 候选保留比例 ${metrics.l1RetentionPercent}%`"
-            />
+            <template v-if="metrics.l1Completed">
+              <p class="stage-flow">{{ metrics.scannedFiles }} → {{ metrics.l1Candidates }} 个候选</p>
+              <p class="stage-detail">
+                已过滤 {{ metrics.l1FilteredCount }} 个唯一大小文件（过滤率 {{ metrics.l1FilterRate }}%）
+              </p>
+              <progress
+                class="stage-progress"
+                :value="metrics.l1RetentionPercent"
+                max="100"
+                :aria-label="`L1 候选保留比例 ${metrics.l1RetentionPercent}%`"
+              />
+            </template>
+            <template v-else>
+              <p class="stage-flow">{{ isRunning ? '正在扫描活跃文件…' : '阶段未完成' }}</p>
+              <p class="stage-detail">
+                {{ isRunning ? '等待 L1 文件大小初筛完成' : '任务在 L1 初筛完成前终止' }}
+              </p>
+              <progress
+                v-if="isRunning"
+                class="stage-progress"
+                aria-label="L1 文件大小初筛进行中"
+              />
+            </template>
           </li>
 
           <li class="stage-card">
@@ -255,16 +301,37 @@ function handleTaskChange(value: string | number) {
               <span class="stage-badge">L2</span>
               <h3 class="stage-title">分段快哈希</h3>
             </div>
-            <p class="stage-flow">{{ metrics.l1Candidates }} → {{ metrics.l2Candidates }} 个候选</p>
-            <p class="stage-detail">
-              已过滤 {{ metrics.l2FilteredCount }} 个首尾不一致文件（阶段过滤率 {{ metrics.l2FilterRate }}%）
-            </p>
-            <progress
-              class="stage-progress"
-              :value="metrics.l2RetentionPercent"
-              max="100"
-              :aria-label="`L2 候选占总量比例 ${metrics.l2RetentionPercent}%`"
-            />
+            <template v-if="metrics.l2Completed">
+              <p class="stage-flow">{{ metrics.l1Candidates }} → {{ metrics.l2Candidates }} 个候选</p>
+              <p class="stage-detail">
+                已过滤 {{ metrics.l2FilteredCount }} 个首尾不一致文件（阶段过滤率 {{ metrics.l2FilterRate }}%）
+              </p>
+              <progress
+                class="stage-progress"
+                :value="metrics.l2RetentionPercent"
+                max="100"
+                :aria-label="`L2 候选占总量比例 ${metrics.l2RetentionPercent}%`"
+              />
+            </template>
+            <template v-else>
+              <p class="stage-flow">
+                {{
+                  metrics.l1Completed
+                    ? `${metrics.l1Candidates} → ${isRunning ? '计算中…' : '--'}`
+                    : isRunning
+                      ? '等待 L1 完成…'
+                      : '阶段未完成'
+                }}
+              </p>
+              <p class="stage-detail">
+                {{ isRunning ? '正在计算分段快哈希，过滤率待生成' : 'L2 阶段未完成，暂无过滤率' }}
+              </p>
+              <progress
+                v-if="isRunning && metrics.l1Completed"
+                class="stage-progress"
+                aria-label="L2 分段快哈希计算中"
+              />
+            </template>
           </li>
 
           <li class="stage-card is-final">
@@ -272,10 +339,32 @@ function handleTaskChange(value: string | number) {
               <span class="stage-badge is-success">L3</span>
               <h3 class="stage-title">SHA-256 精确核验</h3>
             </div>
-            <p class="stage-flow">{{ metrics.duplicateGroups }} 组精确冗余簇</p>
-            <p class="stage-detail">
-              总计减少 {{ metrics.overallPreL3FilterRate }}% 文件全量读取，可释放 {{ formatBytes(metrics.reclaimableBytes) }}
-            </p>
+            <template v-if="metrics.l3Completed">
+              <p class="stage-flow">{{ metrics.duplicateGroups }} 组精确冗余簇</p>
+              <p class="stage-detail">
+                总计减少 {{ metrics.overallPreL3FilterRate }}% 文件全量读取，可释放 {{ formatBytes(metrics.reclaimableBytes) }}
+              </p>
+            </template>
+            <template v-else>
+              <p class="stage-flow">
+                {{
+                  isRunning
+                    ? metrics.l2Completed
+                      ? '全量 SHA-256 核验中…'
+                      : '等待 L2 完成…'
+                    : '阶段未完成'
+                }}
+              </p>
+              <p class="stage-detail">
+                {{
+                  isRunning
+                    ? metrics.l2Completed
+                      ? `L3 前已过滤 ${metrics.overallPreL3FilterRate}% 文件，正在精确核验`
+                      : '待前序漏斗完成后统计精确冗余簇'
+                    : '任务异常中断，未生成冗余簇结果'
+                }}
+              </p>
+            </template>
           </li>
         </ol>
       </template>
