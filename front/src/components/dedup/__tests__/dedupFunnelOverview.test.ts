@@ -1,10 +1,45 @@
 // @vitest-environment happy-dom
-import {describe, expect, it} from 'vitest'
-import {mount} from '@vue/test-utils'
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+import {flushPromises, mount} from '@vue/test-utils'
 import {defineComponent, h} from 'vue'
+import {ApiError} from '@/api/http'
 import type {DedupTaskResponse} from '@/api/dedup'
 import type {StorageSourceResponse} from '@/api/sources'
+import {DEDUP_POLL_INTERVAL_MS} from '@/utils/dedup'
+
+const apiMocks = vi.hoisted(() => ({
+  triggerDedupScan: vi.fn(),
+  listDedupTasks: vi.fn(),
+  getDedupTask: vi.fn(),
+  listSources: vi.fn(),
+  push: vi.fn(),
+  messageSuccess: vi.fn(),
+  messageWarning: vi.fn(),
+  messageError: vi.fn()
+}))
+
+vi.mock('@/api/dedup', () => ({
+  DEFAULT_DEDUP_TASK_LIST_LIMIT: 10,
+  triggerDedupScan: apiMocks.triggerDedupScan,
+  listDedupTasks: apiMocks.listDedupTasks,
+  getDedupTask: apiMocks.getDedupTask
+}))
+vi.mock('@/api/sources', () => ({listSources: apiMocks.listSources}))
+vi.mock('vue-router', () => ({useRouter: () => ({push: apiMocks.push})}))
+vi.mock('element-plus', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('element-plus')>()
+  return {
+    ...actual,
+    ElMessage: {
+      success: apiMocks.messageSuccess,
+      warning: apiMocks.messageWarning,
+      error: apiMocks.messageError
+    }
+  }
+})
+
 import DedupFunnelOverview from '../DedupFunnelOverview.vue'
+import DedupCenterView from '@/views/DedupCenterView.vue'
 
 const ElButtonStub = defineComponent({
   name: 'ElButton',
@@ -293,5 +328,104 @@ describe('DedupFunnelOverview', () => {
       }
     })
     expect(empty.find('.el-empty-stub').exists()).toBe(true)
+  })
+})
+
+describe('DedupCenterView polling lifecycle', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('resumes polling for a running task on mount and stops after COMPLETED', async () => {
+    const running = makeTask({id: 7, status: 'RUNNING', scannedFiles: 10, l1Candidates: 4, finishedAt: null, durationMs: null})
+    const progressing = makeTask({id: 7, status: 'RUNNING', scannedFiles: 50, l1Candidates: 20, finishedAt: null, durationMs: null})
+    const done = makeTask({id: 7, status: 'COMPLETED', scannedFiles: 100, l1Candidates: 40, duplicateGroups: 4})
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValueOnce([running]).mockResolvedValueOnce([done])
+    apiMocks.getDedupTask.mockResolvedValueOnce(progressing).mockResolvedValueOnce(done)
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+    expect(wrapper.find('progress.scan-progress').exists()).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).toHaveBeenCalledTimes(1)
+    expect(apiMocks.getDedupTask).toHaveBeenCalledWith(7)
+    expect(wrapper.text()).toContain('50')
+
+    await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).toHaveBeenCalledTimes(2)
+    expect(apiMocks.listDedupTasks).toHaveBeenCalledTimes(2)
+    expect(apiMocks.messageSuccess).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('triggers scoped scan and handles FAILED terminal state', async () => {
+    const sources = [makeSource({id: 1}), makeSource({id: 2, name: 'S3 备份', sourceType: 'S3'})]
+    const created = makeTask({id: 12, scopeSourceId: 2, scopeSourceName: 'S3 备份', status: 'RUNNING', finishedAt: null, durationMs: null})
+    const failed = makeTask({id: 12, scopeSourceId: 2, scopeSourceName: 'S3 备份', status: 'FAILED', errorMessage: '网络超时'})
+    apiMocks.listSources.mockResolvedValue(sources)
+    apiMocks.listDedupTasks.mockResolvedValueOnce([]).mockResolvedValueOnce([failed])
+    apiMocks.triggerDedupScan.mockResolvedValueOnce(created)
+    apiMocks.getDedupTask.mockResolvedValueOnce(failed)
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+
+    await wrapper.find('select[aria-label="选择查重扫描范围"]').setValue('2')
+    await findButton(wrapper, '开始精确查重').trigger('click')
+    await flushPromises()
+    expect(apiMocks.triggerDedupScan).toHaveBeenCalledWith({scopeSourceId: 2})
+
+    await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+    await flushPromises()
+    expect(apiMocks.messageError).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-alert-type="error"]').text()).toContain('网络超时')
+
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('clears pending poll timer on unmount without leaking requests', async () => {
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValue([makeTask({id: 7, status: 'RUNNING', finishedAt: null, durationMs: null})])
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+    wrapper.unmount()
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).not.toHaveBeenCalled()
+  })
+
+  it('resyncs running tasks when triggerDedupScan returns 409 Conflict', async () => {
+    const running = makeTask({id: 9, status: 'RUNNING', finishedAt: null, durationMs: null})
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValueOnce([]).mockResolvedValueOnce([running])
+    apiMocks.triggerDedupScan.mockRejectedValueOnce(new ApiError(409, '当前已有正在执行的查重任务'))
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+    await findButton(wrapper, '开始精确查重').trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.messageWarning).toHaveBeenCalledWith('当前已有正在执行的查重任务')
+    expect(apiMocks.listDedupTasks).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('progress.scan-progress').exists()).toBe(true)
+    wrapper.unmount()
   })
 })
