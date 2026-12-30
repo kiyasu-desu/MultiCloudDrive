@@ -3,9 +3,11 @@ package com.multiclouddrive.dedup.mapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.multiclouddrive.dedup.entity.DedupGroupItem;
+import com.multiclouddrive.dedup.model.DedupGroupMemberProjection;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -109,4 +111,42 @@ public interface DedupGroupItemMapper extends BaseMapper<DedupGroupItem> {
             .eq(DedupGroupItem::getVirtualNodeId, virtualNodeId)
             .orderByAsc(DedupGroupItem::getId));
     }
+
+    /**
+     * 两段式查询第二阶段：按冗余簇 ID 集合单条 {@code IN} 联表查询脱敏成员实时详情
+     *
+     * @param groupIds 冗余簇 ID 集合
+     * @return 按簇 ID 升序、推荐优先、路径升序排列的成员投影列表
+     */
+    default List<DedupGroupMemberProjection> selectMembersByGroupIds(Collection<Long> groupIds) {
+        if (groupIds == null || groupIds.isEmpty()) {
+            return List.of();
+        }
+        return selectMembersByGroupIdsInternal(groupIds);
+    }
+
+    /**
+     * 内部联表 SQL：严禁查询 {@code encrypted_config}、{@code object_key} 与 {@code base_path}
+     *
+     * @param groupIds 非空冗余簇 ID 集合
+     * @return 脱敏成员投影列表
+     */
+    @Select("<script>"
+        + "SELECT dgi.id AS item_id, dgi.group_id, dgi.virtual_node_id, "
+        + "dgi.is_recommended AS recommended, dgi.action_status, "
+        + "vn.parent_id, vn.name AS file_name, vn.logical_path, vn.status AS node_status, "
+        + "vn.created_at AS node_created_at, vn.updated_at AS node_updated_at, "
+        + "fo.id AS file_object_id, fo.file_size, fo.mime_type, "
+        + "ss.id AS storage_source_id, ss.name AS storage_source_name, "
+        + "ss.source_type AS storage_source_type, ss.health_status AS storage_health_status, "
+        + "ss.priority_weight AS storage_priority_weight "
+        + "FROM dedup_group_item dgi "
+        + "INNER JOIN virtual_node vn ON vn.id = dgi.virtual_node_id "
+        + "LEFT JOIN file_object fo ON fo.id = vn.file_object_id "
+        + "LEFT JOIN storage_source ss ON ss.id = fo.storage_source_id "
+        + "WHERE dgi.group_id IN "
+        + "<foreach collection='groupIds' item='groupId' open='(' separator=',' close=')'>#{groupId}</foreach> "
+        + "ORDER BY dgi.group_id ASC, dgi.is_recommended DESC, vn.logical_path ASC, dgi.id ASC"
+        + "</script>")
+    List<DedupGroupMemberProjection> selectMembersByGroupIdsInternal(@Param("groupIds") Collection<Long> groupIds);
 }
