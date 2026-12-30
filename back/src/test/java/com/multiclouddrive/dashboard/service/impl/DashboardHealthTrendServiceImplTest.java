@@ -151,6 +151,7 @@ class DashboardHealthTrendServiceImplTest {
     /** 验证单源筛选、缺省每源点数上限 60 与未截断场景 */
     @Test
     void shouldFilterSingleSourceWithoutTruncationUsingDefaultLimit() {
+        when(storageProperties.getDegradedLatencyThresholdMs()).thenReturn(1500);
         Instant t1 = Instant.parse("2026-12-30T08:00:00Z");
         Instant t2 = Instant.parse("2026-12-30T08:10:00Z");
         Instant t3 = Instant.parse("2026-12-30T08:20:00Z");
@@ -166,6 +167,7 @@ class DashboardHealthTrendServiceImplTest {
         DashboardHealthTrendResponse resp = service.getHealthTrend("1h", 7L, null);
         assertThat(resp.window()).isEqualTo("1h");
         assertThat(resp.limitPerSource()).isEqualTo(60);
+        assertThat(resp.degradedLatencyThresholdMs()).isEqualTo(1500);
         assertThat(resp.series()).hasSize(1);
         SourceHealthSeries only = resp.series().get(0);
         assertThat(only.storageSourceId()).isEqualTo(7L);
@@ -175,6 +177,31 @@ class DashboardHealthTrendServiceImplTest {
         assertThat(only.truncated()).isFalse();
         assertThat(only.points()).extracting(HealthTrendPoint::sampledAt).containsExactly(t1, t2, t3);
         verify(dashboardHealthTrendMapper).selectLimitedTrendPoints(any(), any(), eq(7L), eq(60));
+    }
+
+    /** 验证阈值配置为 null 时回退默认值，以及全源无采样时短路跳过采样点查询 */
+    @Test
+    void shouldFallbackDefaultThresholdAndShortCircuitWhenAllSourcesHaveNoSamples() {
+        when(storageProperties.getDegradedLatencyThresholdMs()).thenReturn(null);
+        when(dashboardHealthTrendMapper.selectSourceWindowSummaries(any(), any(), isNull())).thenReturn(List.of(
+            new TrendSourceSummaryRow(1L, "源A", StorageType.LOCAL, 60, HealthStatus.UNVERIFIED,
+                0L, 0L, 0L, 0L, null, null),
+            new TrendSourceSummaryRow(2L, "源B", StorageType.S3, 40, HealthStatus.ONLINE,
+                0L, 0L, 0L, 0L, null, null)
+        ));
+        DashboardHealthTrendResponse resp = service.getHealthTrend("6h", null, null);
+        assertThat(resp.degradedLatencyThresholdMs())
+            .isEqualTo(StorageProperties.DEFAULT_DEGRADED_LATENCY_THRESHOLD_MS);
+        assertThat(resp.series()).hasSize(2);
+        for (SourceHealthSeries series : resp.series()) {
+            assertThat(series.totalSampleCount()).isZero();
+            assertThat(series.availabilityPercent()).isNull();
+            assertThat(series.avgLatencyMs()).isNull();
+            assertThat(series.maxLatencyMs()).isNull();
+            assertThat(series.truncated()).isFalse();
+            assertThat(series.points()).isEmpty();
+        }
+        verify(dashboardHealthTrendMapper, never()).selectLimitedTrendPoints(any(), any(), any(), anyInt());
     }
 
     /** 验证非法窗口、非法存储源 ID、越界每源点数返回 400，不存在源返回 404 且不查询采样点 */

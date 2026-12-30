@@ -57,9 +57,14 @@ class DashboardTypeDistributionIntegrationTest {
         long d2 = createNode(d1, "DIR", "d2", null, "ACTIVE");
         long report = createObject(s1, "o-report", 3000L, "Application/PDF; charset=UTF-8");
         long photo = createObject(s1, "o-photo", 2000L, "application/octet-stream");
+        long video = createObject(s1, "o-video", 1200L, "video/mp4");
         long archive = createObject(s1, "o-archive", 1000L, "application/octet-stream");
         long code = createObject(s1, "o-code", 500L, "text/x-java-source");
         long hidden = createObject(s1, "o-hidden", 50L, "application/octet-stream");
+        long paddedHidden = createObject(s1, "o-padded-hidden", 40L, "application/octet-stream");
+        long noDot = createObject(s1, "o-nodot", 30L, "application/octet-stream");
+        long trailingDot = createObject(s1, "o-trailing-dot", 20L, "application/octet-stream");
+        long csv = createObject(s1, "o-csv", 10L, "text/csv");
         long empty = createObject(s1, "o-empty", 0L, "text/plain");
         long song = createObject(s2, "o-song", 1500L, "audio/mpeg");
         long notes = createObject(s2, "o-notes", 700L, "application/octet-stream");
@@ -68,9 +73,14 @@ class DashboardTypeDistributionIntegrationTest {
         long orphanObj = createObject(s1, "o-orphan", 900L, "application/zip");
         createNode(d2, "FILE", "report.PDF", report, "ACTIVE");
         createNode(0L, "FILE", "photo.JPG", photo, "ACTIVE");
+        createNode(0L, "FILE", "clip.mp4", video, "ACTIVE");
         createNode(d1, "FILE", "archive.tar.gz", archive, "ACTIVE");
         createNode(0L, "FILE", "Main.JAVA", code, "ACTIVE");
-        createNode(0L, "FILE", ".gitignore", hidden, "ACTIVE");
+        createExactNameNode(0L, "FILE", ".java", hidden, "ACTIVE");
+        createExactNameNode(d1, "FILE", " .java ", paddedHidden, "ACTIVE");
+        createExactNameNode(0L, "FILE", "README", noDot, "ACTIVE");
+        createExactNameNode(0L, "FILE", "trailing.", trailingDot, "ACTIVE");
+        createNode(0L, "FILE", "data.csv", csv, "ACTIVE");
         createNode(0L, "FILE", "empty.txt", empty, "ACTIVE");
         createNode(0L, "FILE", "song.mp3", song, "ACTIVE");
         createNode(0L, "FILE", "notes.md", notes, "ACTIVE");
@@ -87,22 +97,27 @@ class DashboardTypeDistributionIntegrationTest {
         JsonNode global = objectMapper.readTree(globalBody).path("data");
         assertThat(global.path("storageSourceId").isNull()).isTrue();
         assertThat(global.path("storageSourceName").isNull()).isTrue();
-        assertThat(global.path("totalFiles").asLong()).isEqualTo(8L);
-        assertThat(global.path("totalBytes").asLong()).isEqualTo(8750L);
+        assertThat(global.path("totalFiles").asLong()).isEqualTo(13L);
+        assertThat(global.path("totalBytes").asLong()).isEqualTo(10_050L);
         JsonNode categories = global.path("categories");
         assertThat(categories).hasSize(7);
-        assertCategory(categories.get(0), "DOCUMENT", "文档", 3L, 3700L, 37.5D, 42.3D);
-        assertCategory(categories.get(1), "IMAGE", "图片", 1L, 2000L, 12.5D, 22.9D);
-        assertCategory(categories.get(2), "VIDEO", "视频", 0L, 0L, 0.0D, 0.0D);
-        assertCategory(categories.get(3), "AUDIO", "音频", 1L, 1500L, 12.5D, 17.1D);
-        assertCategory(categories.get(4), "ARCHIVE", "压缩包", 1L, 1000L, 12.5D, 11.4D);
-        assertCategory(categories.get(5), "CODE", "代码", 1L, 500L, 12.5D, 5.7D);
-        assertCategory(categories.get(6), "OTHER", "其他", 1L, 50L, 12.5D, 0.6D);
+        assertCategory(categories.get(0), "DOCUMENT", "文档", 4L, 3710L, 30.8D, 36.9D);
+        assertCategory(categories.get(1), "IMAGE", "图片", 1L, 2000L, 7.7D, 19.9D);
+        assertCategory(categories.get(2), "VIDEO", "视频", 1L, 1200L, 7.7D, 11.9D);
+        assertCategory(categories.get(3), "AUDIO", "音频", 1L, 1500L, 7.7D, 14.9D);
+        assertCategory(categories.get(4), "ARCHIVE", "压缩包", 1L, 1000L, 7.7D, 10.0D);
+        assertCategory(categories.get(5), "CODE", "代码", 1L, 500L, 7.7D, 5.0D);
+        assertCategory(categories.get(6), "OTHER", "其他", 4L, 140L, 30.8D, 1.4D);
         JsonNode top = global.path("topExtensions");
         assertThat(top).hasSize(8);
-        assertExtension(top.get(0), "pdf", 1L, 3000L, 12.5D, 34.3D);
-        assertExtension(top.get(1), "jpg", 1L, 2000L, 12.5D, 22.9D);
-        assertExtension(top.get(7), "txt", 1L, 0L, 12.5D, 0.0D);
+        assertExtension(top.get(0), "pdf", 1L, 3000L, 7.7D, 29.9D);
+        assertExtension(top.get(1), "jpg", 1L, 2000L, 7.7D, 19.9D);
+        assertExtension(top.get(2), "mp3", 1L, 1500L, 7.7D, 14.9D);
+        assertExtension(top.get(3), "mp4", 1L, 1200L, 7.7D, 11.9D);
+        assertExtension(top.get(4), "gz", 1L, 1000L, 7.7D, 10.0D);
+        assertExtension(top.get(5), "md", 1L, 700L, 7.7D, 7.0D);
+        assertExtension(top.get(6), "java", 1L, 500L, 7.7D, 5.0D);
+        assertExtension(top.get(7), "", 4L, 140L, 30.8D, 1.4D);
         String sourceBody = mockMvc.perform(get("/api/v1/dashboard/type-distribution")
                 .param("storageSourceId", String.valueOf(s2)))
             .andExpect(status().isOk())
@@ -191,10 +206,14 @@ class DashboardTypeDistributionIntegrationTest {
     }
 
     private long createNode(long parentId, String type, String name, Long fileObjectId, String status) {
+        return createExactNameNode(parentId, type, PREFIX + name, fileObjectId, status);
+    }
+
+    private long createExactNameNode(long parentId, String type, String exactName, Long fileObjectId, String status) {
         return jdbcTemplate.queryForObject(
             "INSERT INTO virtual_node(parent_id, node_type, name, logical_path, file_object_id, status, deleted_at) "
                 + "VALUES (?, ?, ?, ?, ?, ?, CASE WHEN ? = 'RECYCLED' THEN NOW() ELSE NULL END) RETURNING id",
-            Long.class, parentId, type, PREFIX + name, "/" + PREFIX + name, fileObjectId, status, status
+            Long.class, parentId, type, exactName, "/" + exactName, fileObjectId, status, status
         );
     }
 
