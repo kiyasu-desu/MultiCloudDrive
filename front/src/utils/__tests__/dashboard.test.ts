@@ -39,6 +39,7 @@ import {
   FILE_CATEGORY_META,
   FILE_CATEGORY_ORDER,
   HEALTH_TREND_WINDOW_OPTIONS,
+  formatAverageLatency,
   getCapacityLevel,
   getFileCategoryMeta,
   resolveCapacityUsagePercent
@@ -46,7 +47,8 @@ import {
 import {
   buildCapacityWaterlineOption,
   buildHealthTrendOption,
-  buildTypeDistributionOption
+  buildTypeDistributionOption,
+  escapeHtml
 } from '../dashboardCharts'
 
 function makeSource(overrides: Partial<DashboardSourceCapacity> = {}): DashboardSourceCapacity {
@@ -110,6 +112,14 @@ describe('dashboard metadata and safe lookups', () => {
     expect(getCapacityLevel({capacityKnown: true, totalBytes: 100, usedBytes: 120, usagePercent: 100, overQuota: true})).toBe(CAPACITY_LEVEL_META.overQuota)
     expect(getCapacityLevel({capacityKnown: true, totalBytes: 100, usedBytes: 0, usagePercent: Number.NaN})).toBe(CAPACITY_LEVEL_META.normal)
     expect(resolveCapacityUsagePercent({totalBytes: 100, usedBytes: 80})).toBe(80)
+    expect(resolveCapacityUsagePercent({totalBytes: 3, usedBytes: 1})).toBe(33.3)
+    expect(resolveCapacityUsagePercent({totalBytes: 100, usedBytes: 150})).toBe(100)
+    expect(formatAverageLatency(0.4)).toBe('0.4 ms')
+    expect(formatAverageLatency(12.0)).toBe('12 ms')
+    expect(formatAverageLatency(123.46)).toBe('123.5 ms')
+    expect(formatAverageLatency(null)).toBe('--')
+    expect(formatAverageLatency(-1)).toBe('--')
+    expect(formatAverageLatency(Number.NaN)).toBe('--')
   })
 
   it('exposes the 5 health trend windows in backend order', () => {
@@ -128,7 +138,11 @@ describe('dashboard chart option builders', () => {
     const bars = option.series[0].data as Record<string, any>[]
 
     expect(option.xAxis.data).toEqual(['本地主盘', '对象桶', '归档盘', '推导盘'])
+    expect(option.xAxis.axisLabel.overflow).toBe('truncate')
+    expect(option.xAxis.axisLabel.width).toBe(96)
     expect(bars.map((bar) => bar.value)).toEqual([42.5, 0, 100, 90])
+    expect(bars[0].label).toBeUndefined()
+    expect(bars[1].label).toEqual(expect.objectContaining({show: true, position: 'top', formatter: '未设配额'}))
     expect(bars.map((bar) => bar.itemStyle.color)).toEqual([
       CAPACITY_LEVEL_META.normal.color,
       CAPACITY_LEVEL_META.unknown.color,
@@ -139,6 +153,13 @@ describe('dashboard chart option builders', () => {
     expect(option.tooltip.formatter({name: '对象桶', data: bars[1]})).toContain('未设配额')
     expect(option.tooltip.formatter({name: '归档盘', data: bars[2]})).toContain('超配额')
     expect(option.tooltip.formatter({name: '推导盘', data: bars[3]})).toContain('90%')
+    const xssPayload = '<img src=x onerror=alert(1)>'
+    const specialName = 'NAS <主盘> & 备份'
+    const escapedXss = option.tooltip.formatter({name: xssPayload, data: bars[0]})
+    expect(escapedXss).not.toContain('<img')
+    expect(escapedXss).toContain('&lt;img src=x onerror=alert(1)&gt;')
+    expect(option.tooltip.formatter({name: specialName, data: bars[0]})).toContain('NAS &lt;主盘&gt; &amp; 备份')
+    expect(escapeHtml(`"a'b"`)).toBe('&quot;a&#39;b&quot;')
     expect(option.tooltip.formatter(null)).toBe('')
     expect(buildCapacityWaterlineOption([]).series).toEqual([expect.objectContaining({data: []})])
   })
@@ -163,42 +184,98 @@ describe('dashboard chart option builders', () => {
     expect(sizeTooltip).toContain('60%')
     expect(countTooltip).toContain('2 个')
     expect(countTooltip).toContain('66.7%')
+    const xssTypeTooltip = sizeOption.tooltip.formatter({
+      name: '<img src=x onerror=alert(1)>',
+      value: 100,
+      data: {sizePercent: 1}
+    })
+    expect(xssTypeTooltip).not.toContain('<img')
+    expect(xssTypeTooltip).toContain('&lt;img')
     expect(buildTypeDistributionOption([], 'size').series).toEqual([expect.objectContaining({data: []})])
   })
 
-  it('builds health trend option with degraded markLine on the first non-empty source', () => {
-    const option = buildHealthTrendOption(
-      makeTrend([
+  it('builds health trend option with standalone threshold markLine, abnormal markers, window bounds and safe tooltip', () => {
+    const trend = {
+      ...makeTrend([
         makeSeries(),
         makeSeries({
           storageSourceId: 2,
-          storageSourceName: '对象桶',
+          storageSourceName: '对象桶 <S3> & 备份',
           points: [
-            {sampledAt: '2026-12-30T00:00:00Z', probeStatus: 'ONLINE', latencyMs: 400, usedBytes: 10},
-            {sampledAt: '2026-12-30T01:00:00Z', probeStatus: 'DEGRADED', latencyMs: 1500, usedBytes: 20}
+            {sampledAt: '2026-12-30T00:00:00Z', probeStatus: 'ONLINE', latencyMs: 40, usedBytes: 10},
+            {sampledAt: '2026-12-30T00:30:00Z', probeStatus: 'OFFLINE', latencyMs: 5, usedBytes: 10},
+            {sampledAt: '2026-12-30T01:00:00Z', probeStatus: 'DEGRADED', latencyMs: 80, usedBytes: 20}
           ]
         }),
         makeSeries({
           storageSourceId: 3,
           storageSourceName: '网盘桥接',
-          points: [{sampledAt: '2026-12-30T02:00:00Z', probeStatus: 'ONLINE', latencyMs: 80, usedBytes: 5}]
+          points: [{sampledAt: '2026-12-30T02:00:00Z', probeStatus: 'ONLINE', latencyMs: 60, usedBytes: 5}]
         })
-      ])
-    ) as Record<string, any>
+      ]),
+      from: '2026-12-29T02:00:00Z',
+      to: '2026-12-30T02:00:00Z'
+    } as DashboardHealthTrendResponse
+    const option = buildHealthTrendOption(trend) as Record<string, any>
     const series = option.series as Record<string, any>[]
 
-    expect(series.map((item) => item.name)).toEqual(['无采样源', '对象桶', '网盘桥接'])
+    expect(option.legend.data).toEqual(['无采样源', '对象桶 <S3> & 备份', '网盘桥接'])
+    expect(series).toHaveLength(4)
     expect(series[0].data).toEqual([])
     expect(series[0].markLine).toBeUndefined()
-    expect(series[1].data).toEqual([
-      ['2026-12-30T00:00:00Z', 400],
-      ['2026-12-30T01:00:00Z', 1500]
-    ])
-    expect(series[1].markLine.data[0].yAxis).toBe(1500)
-    expect(series[1].markLine.label.formatter).toContain('1500 ms')
+    expect(series[1].markLine).toBeUndefined()
+    expect(series[1].showSymbol).toBe(true)
+    expect(series[1].data[0]).toMatchObject({value: ['2026-12-30T00:00:00Z', 40], probeStatus: 'ONLINE', symbolSize: 0})
+    expect(series[1].data[1]).toMatchObject({
+      value: ['2026-12-30T00:30:00Z', 5],
+      probeStatus: 'OFFLINE',
+      symbol: 'diamond',
+      symbolSize: 9,
+      itemStyle: {color: '#F56C6C'}
+    })
+    expect(series[1].data[2]).toMatchObject({
+      value: ['2026-12-30T01:00:00Z', 80],
+      probeStatus: 'DEGRADED',
+      symbol: 'circle',
+      symbolSize: 7,
+      itemStyle: {color: '#E6A23C'}
+    })
     expect(series[1].itemStyle.color).toBe('#67C23A')
     expect(series[2].markLine).toBeUndefined()
+    expect(series[3]).toMatchObject({
+      name: '__degraded_threshold__',
+      silent: true,
+      showSymbol: false,
+      tooltip: {show: false},
+      data: []
+    })
+    expect(series[3].markLine.data[0].yAxis).toBe(1500)
+    expect(series[3].markLine.label.formatter).toContain('1500 ms')
+    expect(option.grid.top).toBe(56)
+    expect(option.xAxis.min).toBe(Date.parse('2026-12-29T02:00:00Z'))
+    expect(option.xAxis.max).toBe(Date.parse('2026-12-30T02:00:00Z'))
     expect(option.yAxis.min).toBe(0)
+    expect(option.yAxis.max({max: 80})).toBe(1650)
+    expect(option.yAxis.max({max: 2000})).toBe(2200)
+
+    const tooltipHtml = option.tooltip.formatter([
+      {
+        seriesName: '<img src=x onerror=alert(1)>',
+        value: ['2026-12-30T00:30:00Z', 5],
+        data: {value: ['2026-12-30T00:30:00Z', 5], probeStatus: 'OFFLINE'}
+      },
+      {
+        seriesName: '__degraded_threshold__',
+        value: ['2026-12-30T00:30:00Z', 1500],
+        data: {}
+      }
+    ])
+    expect(tooltipHtml).not.toContain('__degraded_threshold__')
+    expect(tooltipHtml).not.toContain('<img')
+    expect(tooltipHtml).toContain('&lt;img src=x onerror=alert(1)&gt;')
+    expect(tooltipHtml).toContain('5 ms')
+    expect(tooltipHtml).toContain('离线')
+    expect(option.tooltip.formatter([{seriesName: '__degraded_threshold__'}])).toBe('')
   })
 
   it('handles health trend responses with no series or only empty samples', () => {

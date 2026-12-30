@@ -177,10 +177,10 @@ describe('HealthTrendCard', () => {
     expect(chart.exists()).toBe(true)
     expect(chart.props('ariaLabel')).toBe('存储源延迟趋势折线图（最近 24 小时）')
     const option = chart.props('option') as {
-      series: Array<{markLine?: {data: Array<{yAxis: number}>}; data: unknown[]}>
+      series: Array<{name?: string; markLine?: {data: Array<{yAxis: number}>}; data: unknown[]}>
     }
     expect(option.series[0].data).toHaveLength(2)
-    expect(option.series[0].markLine?.data[0].yAxis).toBe(1500)
+    expect(option.series.find((item) => item.markLine)?.markLine?.data[0].yAxis).toBe(1500)
 
     const rowText = wrapper.find('tbody tr').text()
     expect(rowText).toContain('本地主盘')
