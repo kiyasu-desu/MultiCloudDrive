@@ -723,6 +723,7 @@ describe('DedupGroupListPanel 安全清洗与互斥交互', () => {
     expect(dialog.text()).toContain('每个冗余簇至少保留 1 份活跃副本')
     expect(wrapper.emitted('clean-busy-change')).toEqual([[true], [false]])
     expect(dialog.props('submitting')).toBe(false)
+    expect(findButton(wrapper, '确认安全清理').attributes('disabled')).toBeUndefined()
 
     await findButton(wrapper, '取消').trigger('click')
     await nextTick()

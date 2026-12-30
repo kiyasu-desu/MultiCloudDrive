@@ -465,7 +465,7 @@ function handleCleanDialogVisibleChange(nextVisible: boolean) {
 }
 
 async function handleConfirmClean() {
-  if (cleanSubmitting.value || props.scanning || loading.value) return
+  if (interactionLocked.value) return
   const itemIds = pendingCleanItemIds.value
   const summary = pendingCleanSummary.value
   if (!summary || itemIds.length === 0) return

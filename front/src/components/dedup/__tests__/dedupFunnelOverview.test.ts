@@ -583,7 +583,7 @@ describe('DedupCenterView polling lifecycle', () => {
     apiMocks.listDedupTasks
       .mockResolvedValueOnce([task11])
       .mockResolvedValueOnce([task11])
-      .mockResolvedValueOnce([task12, task11])
+      .mockResolvedValueOnce([task12])
     apiMocks.listDedupGroups.mockClear()
 
     const wrapper = mount(DedupCenterView, mountOptions)
@@ -597,6 +597,9 @@ describe('DedupCenterView polling lifecycle', () => {
     await findButton(wrapper, '刷新数据').trigger('click')
     await flushPromises()
     expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(3)
+    expect(apiMocks.listDedupGroups).toHaveBeenLastCalledWith(
+      expect.objectContaining({taskId: 12})
+    )
     wrapper.unmount()
   })
 
