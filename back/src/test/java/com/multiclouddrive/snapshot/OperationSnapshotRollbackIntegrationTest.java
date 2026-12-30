@@ -378,7 +378,8 @@ class OperationSnapshotRollbackIntegrationTest {
 
         long work = mkdir(0L, TEST_PREFIX + "conc-work");
         long archive = mkdir(0L, TEST_PREFIX + "conc-archive");
-        long moving = mkdir(work, "moving");
+        String movingName = TEST_PREFIX + "conc-moving";
+        long moving = mkdir(work, movingName);
         String mvBatch = mutateBatch(patch("/api/v1/vfs/move"),
             Map.of("nodeIds", List.of(moving), "targetParentId", 0L));
         String moveWorkBody = objectMapper.writeValueAsString(
@@ -417,10 +418,12 @@ class OperationSnapshotRollbackIntegrationTest {
         VirtualNode finalMoving = virtualNodeMapper.selectById(moving);
         if (rollbackStatus.get() == HTTP_OK) {
             assertThat(finalMoving.getParentId()).isEqualTo(work);
-            assertThat(finalMoving.getLogicalPath()).isEqualTo(finalWork.getLogicalPath() + "/moving");
+            assertThat(finalMoving.getLogicalPath()).isEqualTo(finalWork.getLogicalPath() + "/" + movingName);
             assertThat(operationSnapshotMapper.selectByBatchId(mvBatch).get(0).getStatus())
                 .isEqualTo(SnapshotStatus.ROLLED_BACK);
         } else {
+            assertThat(finalMoving.getParentId()).isZero();
+            assertThat(finalMoving.getLogicalPath()).isEqualTo("/" + movingName);
             assertThat(operationSnapshotMapper.selectByBatchId(mvBatch).get(0).getStatus())
                 .isEqualTo(SnapshotStatus.COMMITTED);
         }
