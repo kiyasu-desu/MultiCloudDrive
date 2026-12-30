@@ -1,5 +1,6 @@
 import {HEALTH_TREND_WINDOWS, type FileCategory, type HealthTrendWindow} from '@/api/dashboard'
 import type {SelectOption, StatusBadgeMeta} from './recycleSnapshot'
+import {calcUsagePercent} from './storageSource'
 
 /**
  * 容量水位偏高预警阈值（百分比）
@@ -101,7 +102,19 @@ export function resolveCapacityUsagePercent(input: CapacityLevelInput): number |
   if (typeof usedBytes !== 'number' || !Number.isFinite(usedBytes) || usedBytes < 0) {
     return null
   }
-  return (usedBytes / totalBytes) * 100
+  return calcUsagePercent(usedBytes, totalBytes)
+}
+
+/**
+ * 格式化平均响应延迟（保留 1 位小数并去除尾随 .0，非法或空值返回 '--'）
+ */
+export function formatAverageLatency(latencyMs: number | null | undefined): string {
+  if (latencyMs == null || !Number.isFinite(latencyMs) || latencyMs < 0) {
+    return '--'
+  }
+  const rounded = Math.round(latencyMs * 10) / 10
+  const formatted = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+  return `${formatted} ms`
 }
 
 /**

@@ -177,10 +177,10 @@ describe('HealthTrendCard', () => {
     expect(chart.exists()).toBe(true)
     expect(chart.props('ariaLabel')).toBe('存储源延迟趋势折线图（最近 24 小时）')
     const option = chart.props('option') as {
-      series: Array<{markLine?: {data: Array<{yAxis: number}>}; data: unknown[]}>
+      series: Array<{name?: string; markLine?: {data: Array<{yAxis: number}>}; data: unknown[]}>
     }
     expect(option.series[0].data).toHaveLength(2)
-    expect(option.series[0].markLine?.data[0].yAxis).toBe(1500)
+    expect(option.series.find((item) => item.markLine)?.markLine?.data[0].yAxis).toBe(1500)
 
     const rowText = wrapper.find('tbody tr').text()
     expect(rowText).toContain('本地主盘')
@@ -313,5 +313,30 @@ describe('HealthTrendCard', () => {
     })
     expect(emptySourceWrapper.text()).toContain('尚未接入存储源，暂无健康趋势数据')
     expect(emptySourceWrapper.findComponent(EChartCanvas).exists()).toBe(false)
+  })
+
+  it('preserves one decimal place for average latency and keeps source type and status inline', () => {
+    const wrapper = mount(HealthTrendCard, {
+      props: {
+        trend: makeTrend({
+          series: [
+            makeSeries({storageSourceId: 1, storageSourceName: '慢速源', avgLatencyMs: 12.4, maxLatencyMs: 20}),
+            makeSeries({storageSourceId: 2, storageSourceName: '极速源', avgLatencyMs: 0.4, maxLatencyMs: 1})
+          ]
+        }),
+        sourceOptions
+      },
+      ...mountOptions
+    })
+
+    const tableRows = wrapper.findAll('tbody tr')
+    expect(tableRows[0].text()).toContain('平均 12.4 ms')
+    expect(tableRows[0].text()).toContain('峰值 20 ms')
+    expect(tableRows[1].text()).toContain('平均 0.4 ms')
+    expect(tableRows[1].text()).toContain('峰值 1 ms')
+    const metaLine = tableRows[0].find('.source-meta-line')
+    expect(metaLine.exists()).toBe(true)
+    expect(metaLine.text()).toContain('本地磁盘 · 当前')
+    expect(metaLine.text()).toContain('在线')
   })
 })

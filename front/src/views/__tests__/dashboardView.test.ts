@@ -30,6 +30,7 @@ vi.mock('@/api/dashboard', async (importOriginal) => {
   }
 })
 
+import {ApiError} from '@/api/http'
 import DashboardView from '../DashboardView.vue'
 import EChartCanvas from '@/components/dashboard/EChartCanvas.vue'
 import HealthTrendCard from '@/components/dashboard/HealthTrendCard.vue'
@@ -37,7 +38,11 @@ import HealthTrendCard from '@/components/dashboard/HealthTrendCard.vue'
 const ElCardStub = defineComponent({
   name: 'ElCard',
   setup(_, {slots}) {
-    return () => h('section', {class: 'el-card-stub'}, [slots.header?.(), slots.default?.()])
+    return () =>
+      h('section', {class: 'el-card-stub'}, [
+        slots.header?.(),
+        h('div', {class: 'el-card__body'}, slots.default?.())
+      ])
   }
 })
 
@@ -287,7 +292,11 @@ describe('DashboardView', () => {
     const wrapper = mount(DashboardView, mountOptions)
     await flushPromises()
 
-    expect(wrapper.find('[role="alert"]').text()).toContain('全景总览加载失败：总览服务异常')
+    const alertCard = wrapper.find('[role="alert"]')
+    const stateBody = alertCard.find('.el-card__body > .section-state-body')
+    expect(stateBody.exists()).toBe(true)
+    expect(stateBody.text()).toContain('全景总览加载失败：总览服务异常')
+    expect(stateBody.find('button').text()).toBe('重试加载总览')
     expect(wrapper.text()).toContain('文件类型分布')
     expect(wrapper.text()).toContain('文档')
     expect(wrapper.text()).toContain('存储源健康与延迟趋势')
@@ -424,6 +433,101 @@ describe('DashboardView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('图片')
     expect(wrapper.text()).not.toContain('文件类型分布加载失败')
+  })
+
+  it('resets deleted selected source filters to global view when overview refreshes', async () => {
+    const typeInitial = makeTypeDistribution()
+    const trendInitial = makeTrend()
+    mocks.getOverview
+      .mockResolvedValueOnce(
+        makeOverview({sources: [makeSource(), makeSource({id: 2, name: '待删对象桶', sourceType: 'S3'})]})
+      )
+      .mockResolvedValueOnce(makeOverview({sources: [makeSource()]}))
+    mocks.getTypeDistribution
+      .mockResolvedValueOnce(typeInitial)
+      .mockResolvedValueOnce(makeTypeDistribution({storageSourceId: 2, storageSourceName: '待删对象桶'}))
+      .mockResolvedValueOnce(typeInitial)
+      .mockResolvedValueOnce(typeInitial)
+    mocks.getHealthTrend
+      .mockResolvedValueOnce(trendInitial)
+      .mockResolvedValueOnce(makeTrend({series: [makeSeries({storageSourceId: 2, storageSourceName: '待删对象桶'})]}))
+      .mockResolvedValueOnce(trendInitial)
+      .mockResolvedValueOnce(trendInitial)
+
+    const wrapper = mount(DashboardView, mountOptions)
+    await flushPromises()
+    await wrapper.find('select[aria-label="筛选存储源"]').setValue('2')
+    await wrapper.find('select[aria-label="筛选健康趋势存储源"]').setValue('2')
+    await flushPromises()
+
+    await findButton(wrapper, '刷新看板').trigger('click')
+    await flushPromises()
+
+    expect(mocks.getTypeDistribution).toHaveBeenLastCalledWith(null)
+    expect(mocks.getHealthTrend).toHaveBeenLastCalledWith({window: '24h', storageSourceId: null})
+    expect((wrapper.find('select[aria-label="筛选存储源"]').element as HTMLSelectElement).value).toBe('ALL')
+    expect((wrapper.find('select[aria-label="筛选健康趋势存储源"]').element as HTMLSelectElement).value).toBe('ALL')
+  })
+
+  it('auto-falls back to global view once on single-source 404 and does not loop on global 404', async () => {
+    mocks.getOverview.mockResolvedValue(
+      makeOverview({sources: [makeSource(), makeSource({id: 2, name: '已删对象桶', sourceType: 'S3'})]})
+    )
+    mocks.getTypeDistribution
+      .mockResolvedValueOnce(makeTypeDistribution())
+      .mockRejectedValueOnce(new ApiError(404, '存储源不存在'))
+      .mockResolvedValueOnce(makeTypeDistribution())
+    mocks.getHealthTrend
+      .mockResolvedValueOnce(makeTrend())
+      .mockRejectedValueOnce(new ApiError(404, '存储源不存在'))
+      .mockResolvedValueOnce(makeTrend())
+
+    const wrapper = mount(DashboardView, mountOptions)
+    await flushPromises()
+    await wrapper.find('select[aria-label="筛选存储源"]').setValue('2')
+    await wrapper.find('select[aria-label="筛选健康趋势存储源"]').setValue('2')
+    await flushPromises()
+
+    expect(mocks.getTypeDistribution).toHaveBeenCalledTimes(3)
+    expect(mocks.getTypeDistribution).toHaveBeenLastCalledWith(null)
+    expect(mocks.getHealthTrend).toHaveBeenCalledTimes(3)
+    expect(mocks.getHealthTrend).toHaveBeenLastCalledWith({window: '24h', storageSourceId: null})
+    expect(wrapper.text()).not.toContain('文件类型分布加载失败')
+    expect(wrapper.text()).not.toContain('健康趋势加载失败')
+    expect((wrapper.find('select[aria-label="筛选存储源"]').element as HTMLSelectElement).value).toBe('ALL')
+    expect((wrapper.find('select[aria-label="筛选健康趋势存储源"]').element as HTMLSelectElement).value).toBe('ALL')
+
+    mocks.getTypeDistribution.mockRejectedValueOnce(new ApiError(404, '接口不存在'))
+    mocks.getHealthTrend.mockRejectedValueOnce(new ApiError(404, '接口不存在'))
+    await findButton(wrapper, '刷新看板').trigger('click')
+    await flushPromises()
+
+    expect(mocks.getTypeDistribution).toHaveBeenCalledTimes(4)
+    expect(mocks.getHealthTrend).toHaveBeenCalledTimes(4)
+    expect(wrapper.text()).toContain('文件类型分布加载失败：接口不存在')
+    expect(wrapper.text()).toContain('健康趋势加载失败：接口不存在')
+  })
+
+  it('shows error state and recovers when refreshing after initial overview success fails', async () => {
+    mocks.getOverview
+      .mockResolvedValueOnce(makeOverview())
+      .mockRejectedValueOnce(new Error('刷新总览超时'))
+      .mockResolvedValueOnce(makeOverview())
+    mocks.getTypeDistribution.mockResolvedValue(makeTypeDistribution())
+    mocks.getHealthTrend.mockResolvedValue(makeTrend())
+
+    const wrapper = mount(DashboardView, mountOptions)
+    await flushPromises()
+    expect(wrapper.findAll('.dashboard-kpi-card')).toHaveLength(4)
+
+    await findButton(wrapper, '刷新看板').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"] .el-card__body > .section-state-body').text()).toContain('刷新总览超时')
+
+    await findButton(wrapper, '重试加载总览').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('刷新总览超时')
+    expect(wrapper.findAll('.dashboard-kpi-card')).toHaveLength(4)
   })
 
   it('stays safe when unmounted with pending requests', async () => {

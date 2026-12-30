@@ -272,4 +272,53 @@ describe('TypeDistributionCard', () => {
     expect(wrapper.findComponent(EChartCanvas).exists()).toBe(true)
     expect(wrapper.findComponent(EChartCanvas).props('ariaLabel')).toBe('文件类型分布环形图（按文件数量）')
   })
+
+  it('distinguishes empty extension from literal .none extension and hides refreshing badge on error', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const wrapper = mount(TypeDistributionCard, {
+        props: {
+          distribution: makeDistribution({
+            topExtensions: [
+              {extension: '', fileCount: 1, totalBytes: 200, countPercent: 50, sizePercent: 50},
+              {extension: 'none', fileCount: 1, totalBytes: 200, countPercent: 50, sizePercent: 50}
+            ]
+          }),
+          sourceOptions,
+          selectedSourceId: 1,
+          loading: true,
+          error: '请求超时'
+        },
+        ...mountOptions
+      })
+
+      expect(wrapper.find('.header-meta').exists()).toBe(true)
+      expect(wrapper.find('.header-meta').text()).toContain('本地主盘')
+      expect(wrapper.find('.header-meta').text()).not.toContain('刷新中…')
+
+      const okWrapper = mount(TypeDistributionCard, {
+        props: {
+          distribution: makeDistribution({
+            topExtensions: [
+              {extension: '', fileCount: 1, totalBytes: 200, countPercent: 50, sizePercent: 50},
+              {extension: 'none', fileCount: 1, totalBytes: 200, countPercent: 50, sizePercent: 50}
+            ]
+          }),
+          sourceOptions,
+          selectedSourceId: 1,
+          loading: true
+        },
+        ...mountOptions
+      })
+
+      expect(okWrapper.find('.header-meta').text()).toContain('刷新中…')
+      expect(okWrapper.findAll('.extension-chip').map((chip) => chip.text())).toEqual([
+        '无扩展名50%',
+        '.none50%'
+      ])
+      expect(warnSpy.mock.calls.some((args) => String(args[0]).includes('Duplicate keys'))).toBe(false)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
 })

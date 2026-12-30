@@ -7,7 +7,7 @@ import {
   type HealthTrendWindow
 } from '@/api/dashboard'
 import EChartCanvas from './EChartCanvas.vue'
-import {HEALTH_TREND_WINDOW_OPTIONS} from '@/utils/dashboard'
+import {HEALTH_TREND_WINDOW_OPTIONS, formatAverageLatency} from '@/utils/dashboard'
 import {buildHealthTrendOption} from '@/utils/dashboardCharts'
 import {
   formatDateTime,
@@ -176,8 +176,10 @@ function handleSourceChange(value: string | number) {
             <tr v-for="row in rows" :key="row.storageSourceId">
               <td>
                 <span class="source-name">{{ row.storageSourceName || `存储源 #${row.storageSourceId}` }}</span>
-                <span class="source-meta">{{ row.typeLabel }} · 当前</span>
-                <el-tag size="small" effect="plain" :type="row.healthMeta.tagType">{{ row.healthMeta.label }}</el-tag>
+                <span class="source-meta-line">
+                  <span>{{ row.typeLabel }} · 当前</span>
+                  <el-tag size="small" effect="plain" :type="row.healthMeta.tagType">{{ row.healthMeta.label }}</el-tag>
+                </span>
                 <span v-if="row.totalSampleCount === 0" class="node-empty-hint">当前窗口暂无采样，等待探活或切换更长窗口</span>
               </td>
               <td>
@@ -192,7 +194,7 @@ function handleSourceChange(value: string | number) {
                 <span class="cell-hint">在线 {{ row.onlineCount }} / 降级 {{ row.degradedCount }} / 离线 {{ row.offlineCount }}</span>
               </td>
               <td>
-                <span>平均 {{ formatLatency(row.avgLatencyMs) }}</span>
+                <span>平均 {{ formatAverageLatency(row.avgLatencyMs) }}</span>
                 <span class="cell-hint">峰值 {{ formatLatency(row.maxLatencyMs) }}</span>
               </td>
               <td>
@@ -222,6 +224,7 @@ function handleSourceChange(value: string | number) {
 .trend-table th, .trend-table td {padding: 8px 10px; border-block-end: 1px solid var(--mcd-border); text-align: start; vertical-align: top;}
 .trend-table th {font-weight: 600; color: var(--mcd-text-muted); background: #fafafa; white-space: nowrap;}
 .source-name {display: block; font-weight: 600; color: var(--mcd-text-primary);}
-.source-meta, .cell-hint, .node-empty-hint {display: block; margin-block-start: 2px; font-size: .75rem; color: var(--mcd-text-muted);}
+.source-meta-line {display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-block-start: 2px; font-size: .75rem; color: var(--mcd-text-muted);}
+.cell-hint, .node-empty-hint {display: block; margin-block-start: 2px; font-size: .75rem; color: var(--mcd-text-muted);}
 .node-empty-hint {color: #b45309;}
 </style>
