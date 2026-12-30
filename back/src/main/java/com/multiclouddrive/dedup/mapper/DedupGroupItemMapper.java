@@ -4,10 +4,12 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.multiclouddrive.dedup.entity.DedupGroupItem;
 import com.multiclouddrive.dedup.model.DedupGroupMemberProjection;
+import com.multiclouddrive.dedup.model.DedupItemActionStatus;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -149,4 +151,98 @@ public interface DedupGroupItemMapper extends BaseMapper<DedupGroupItem> {
         + "ORDER BY dgi.group_id ASC, dgi.is_recommended DESC, vn.logical_path ASC, dgi.id ASC"
         + "</script>")
     List<DedupGroupMemberProjection> selectMembersByGroupIdsInternal(@Param("groupIds") Collection<Long> groupIds);
+
+    /**
+     * 按主键升序加排他锁查询指定冗余簇的全部兄弟成员（须在锁定 {@code virtual_node} 之后调用）
+     *
+     * @param groupIds 冗余簇 ID 集合
+     * @return 按主键升序排列并已加 {@code FOR UPDATE} 锁的成员列表；集合为空时返回空列表
+     */
+    default List<DedupGroupItem> selectByGroupIdsForUpdate(Collection<Long> groupIds) {
+        if (groupIds == null || groupIds.isEmpty()) {
+            return List.of();
+        }
+        return selectByGroupIdsForUpdateInternal(groupIds);
+    }
+
+    /**
+     * 内部锁行 SQL：查询受影响簇全部兄弟成员
+     *
+     * @param groupIds 非空冗余簇 ID 集合
+     * @return 已加锁成员列表
+     */
+    @Select("<script>"
+        + "SELECT id, group_id, virtual_node_id, is_recommended, action_status "
+        + "FROM dedup_group_item WHERE group_id IN "
+        + "<foreach collection='groupIds' item='groupId' open='(' separator=',' close=')'>#{groupId}</foreach> "
+        + "ORDER BY id ASC FOR UPDATE"
+        + "</script>")
+    List<DedupGroupItem> selectByGroupIdsForUpdateInternal(@Param("groupIds") Collection<Long> groupIds);
+
+    /**
+     * {@code DEDUP_CLEAN} 快照回滚专用：按主键升序锁定待复位为 {@code PENDING} 的成员 ID
+     * <p>仅复位被本批次还原节点对应的 {@code CLEANED} 项及同簇 {@code KEPT} 项，
+     * 保留同簇由更早未回滚批次清理的 {@code CLEANED} 项不变
+     *
+     * @param restoredNodeIds 本批次还原的虚拟文件节点 ID 集合
+     * @return 按主键升序排列并已加 {@code FOR UPDATE} 锁的待复位成员主键 ID 列表
+     */
+    default List<Long> selectItemIdsToResetForUpdate(Collection<Long> restoredNodeIds) {
+        if (restoredNodeIds == null || restoredNodeIds.isEmpty()) {
+            return List.of();
+        }
+        return selectItemIdsToResetForUpdateInternal(restoredNodeIds);
+    }
+
+    /**
+     * 内部锁行 SQL：定位并锁定需随 {@code DEDUP_CLEAN} 回滚复位的成员 ID
+     *
+     * @param restoredNodeIds 非空被还原节点 ID 集合
+     * @return 已加锁待复位成员主键 ID 列表
+     */
+    @Select("<script>"
+        + "SELECT dgi.id FROM dedup_group_item dgi "
+        + "WHERE EXISTS ("
+        + "SELECT 1 FROM dedup_group_item ref WHERE ref.group_id = dgi.group_id "
+        + "AND ref.virtual_node_id IN "
+        + "<foreach collection='restoredNodeIds' item='nodeId' open='(' separator=',' close=')'>#{nodeId}</foreach>"
+        + ") "
+        + "AND ((dgi.virtual_node_id IN "
+        + "<foreach collection='restoredNodeIds' item='nodeId' open='(' separator=',' close=')'>#{nodeId}</foreach> "
+        + "AND dgi.action_status = 'CLEANED') "
+        + "OR dgi.action_status = 'KEPT') "
+        + "ORDER BY dgi.id ASC FOR UPDATE"
+        + "</script>")
+    List<Long> selectItemIdsToResetForUpdateInternal(@Param("restoredNodeIds") Collection<Long> restoredNodeIds);
+
+    /**
+     * 按主键集合批量更新冗余簇成员处置状态
+     *
+     * @param itemIds      成员主键 ID 集合
+     * @param actionStatus 目标处置状态
+     * @return 受影响行数；集合或状态为空时返回 {@code 0}
+     */
+    default int updateActionStatusByIds(Collection<Long> itemIds, DedupItemActionStatus actionStatus) {
+        if (itemIds == null || itemIds.isEmpty() || actionStatus == null) {
+            return 0;
+        }
+        return updateActionStatusByIdsInternal(itemIds, actionStatus);
+    }
+
+    /**
+     * 内部批量状态更新 SQL
+     *
+     * @param itemIds      非空成员主键 ID 集合
+     * @param actionStatus 目标处置状态
+     * @return 受影响行数
+     */
+    @Update("<script>"
+        + "UPDATE dedup_group_item SET action_status = #{actionStatus} "
+        + "WHERE id IN "
+        + "<foreach collection='itemIds' item='itemId' open='(' separator=',' close=')'>#{itemId}</foreach>"
+        + "</script>")
+    int updateActionStatusByIdsInternal(
+        @Param("itemIds") Collection<Long> itemIds,
+        @Param("actionStatus") DedupItemActionStatus actionStatus
+    );
 }

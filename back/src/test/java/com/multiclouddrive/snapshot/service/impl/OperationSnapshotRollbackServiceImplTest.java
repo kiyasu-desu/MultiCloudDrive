@@ -2,6 +2,8 @@ package com.multiclouddrive.snapshot.service.impl;
 
 import com.multiclouddrive.common.api.ErrorCode;
 import com.multiclouddrive.common.exception.BusinessException;
+import com.multiclouddrive.dedup.mapper.DedupGroupItemMapper;
+import com.multiclouddrive.dedup.model.DedupItemActionStatus;
 import com.multiclouddrive.snapshot.dto.SnapshotRollbackResponse;
 import com.multiclouddrive.snapshot.entity.OperationSnapshot;
 import com.multiclouddrive.snapshot.mapper.OperationSnapshotMapper;
@@ -49,6 +51,12 @@ class OperationSnapshotRollbackServiceImplTest {
      */
     @Mock
     private VirtualNodeMapper virtualNodeMapper;
+
+    /**
+     * 模拟的冗余簇成员 Mapper
+     */
+    @Mock
+    private DedupGroupItemMapper dedupGroupItemMapper;
 
     /**
      * 待测回滚服务实现
@@ -266,6 +274,41 @@ class OperationSnapshotRollbackServiceImplTest {
 
         assertThat(service.rollbackBatch("b-rst-f").restoredCount()).isEqualTo(1);
         verify(operationSnapshotMapper, never()).selectRestoreSnapshotIdsWithNewerChildren(List.of(51L));
+    }
+
+    /**
+     * 验证 {@code DEDUP_CLEAN} 回滚自动复位关联查重成员为 {@code PENDING}，普通 {@code SOFT_DELETE} 不触碰查重表
+     */
+    @Test
+    void shouldResetDedupItemsOnDedupCleanRollbackOnly() {
+        OperationSnapshot cleanSnap = snap(80L, "b-clean", OperationType.DEDUP_CLEAN, 12L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.FILE, 0L, "dup.bin"),
+            new NodeStateSnapshot(VirtualNodeType.FILE, 0L, "dup.bin", "/dup.bin", VirtualNodeStatus.RECYCLED, 0L, Instant.now()));
+        VirtualNode recycled = node(12L, 0L, VirtualNodeType.FILE, "dup.bin", "/dup.bin", VirtualNodeStatus.RECYCLED);
+
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-clean")).thenReturn(List.of(cleanSnap));
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(anyCollection(), isNull())).thenReturn(List.of(recycled));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(12L, 80L)));
+        when(virtualNodeMapper.markRestored(eq(12L), eq(0L), eq("/dup.bin"), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-clean"), any(Instant.class))).thenReturn(1);
+        when(dedupGroupItemMapper.selectItemIdsToResetForUpdate(anyCollection())).thenReturn(List.of(101L, 102L));
+
+        SnapshotRollbackResponse cleanResp = service.rollbackBatch("b-clean");
+        assertThat(cleanResp.opType()).isEqualTo(OperationType.DEDUP_CLEAN);
+        verify(dedupGroupItemMapper).updateActionStatusByIds(List.of(101L, 102L), DedupItemActionStatus.PENDING);
+
+        OperationSnapshot delSnap = snap(81L, "b-del-only", OperationType.SOFT_DELETE, 13L, SnapshotStatus.COMMITTED,
+            state(VirtualNodeType.FILE, 0L, "one.bin"),
+            new NodeStateSnapshot(VirtualNodeType.FILE, 0L, "one.bin", "/one.bin", VirtualNodeStatus.RECYCLED, 0L, Instant.now()));
+        VirtualNode delNode = node(13L, 0L, VirtualNodeType.FILE, "one.bin", "/one.bin", VirtualNodeStatus.RECYCLED);
+        when(operationSnapshotMapper.selectByBatchIdForUpdate("b-del-only")).thenReturn(List.of(delSnap));
+        when(virtualNodeMapper.selectRecycledSubtreesForUpdate(anyCollection(), isNull())).thenReturn(List.of(delNode));
+        when(operationSnapshotMapper.selectLatestCommittedSnapshotIds(anyCollection())).thenReturn(List.of(latest(13L, 81L)));
+        when(virtualNodeMapper.markRestored(eq(13L), eq(0L), eq("/one.bin"), any(Instant.class))).thenReturn(1);
+        when(operationSnapshotMapper.markBatchRolledBack(eq("b-del-only"), any(Instant.class))).thenReturn(1);
+
+        service.rollbackBatch("b-del-only");
+        verify(dedupGroupItemMapper, never()).selectItemIdsToResetForUpdate(eq(java.util.Set.of(13L)));
     }
 
     /**

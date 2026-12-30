@@ -3,6 +3,8 @@ package com.multiclouddrive.snapshot.service.impl;
 import com.multiclouddrive.common.api.ErrorCode;
 import com.multiclouddrive.common.exception.BusinessException;
 import com.multiclouddrive.common.exception.SqlStateUtils;
+import com.multiclouddrive.dedup.mapper.DedupGroupItemMapper;
+import com.multiclouddrive.dedup.model.DedupItemActionStatus;
 import com.multiclouddrive.snapshot.dto.SnapshotRollbackResponse;
 import com.multiclouddrive.snapshot.entity.OperationSnapshot;
 import com.multiclouddrive.snapshot.mapper.OperationSnapshotMapper;
@@ -40,7 +42,7 @@ import java.util.Set;
 /**
  * 操作快照批次一键事务回滚服务实现
  * <br>
- * 严格遵循全局锁序 {@code operation_snapshot -> virtual_node}（同表按 {@code id ASC}）；
+ * 严格遵循全局锁序 {@code operation_snapshot -> virtual_node -> dedup_group_item}（同表按 {@code id ASC}）；
  * 支持全部 5 类操作（{@code RENAME}、{@code MOVE}、{@code SOFT_DELETE}、{@code DEDUP_CLEAN}、{@code RESTORE}）
  * 的一致性校验与原子级联回滚。
  */
@@ -113,6 +115,11 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
      * 虚拟节点表 Mapper
      */
     private final VirtualNodeMapper virtualNodeMapper;
+
+    /**
+     * 冗余簇成员表 Mapper，供 {@code DEDUP_CLEAN} 回滚时复位处置状态
+     */
+    private final DedupGroupItemMapper dedupGroupItemMapper;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -288,6 +295,14 @@ public class OperationSnapshotRollbackServiceImpl implements OperationSnapshotRo
         int marked = operationSnapshotMapper.markBatchRolledBack(batchId, now);
         if (marked != snapshots.size()) {
             throw new BusinessException(ErrorCode.CONFLICT, MSG_CONCURRENT_MODIFIED);
+        }
+        if (opType == OperationType.DEDUP_CLEAN) {
+            List<Long> resetItemIds = dedupGroupItemMapper.selectItemIdsToResetForUpdate(targetIds);
+            if (resetItemIds != null && !resetItemIds.isEmpty()) {
+                dedupGroupItemMapper.updateActionStatusByIds(resetItemIds, DedupItemActionStatus.PENDING);
+                log.debug("回滚 DEDUP_CLEAN 批次已复位查重成员状态: batchId={}, resetCount={}",
+                    batchId, resetItemIds.size());
+            }
         }
         log.info("回滚软删除/查重清理快照批次成功: batchId={}, opType={}, restored={}, cascaded={}, fallbackToRoot={}",
             batchId, opType, plans.size(), descendants.size(), fallbackCount);
