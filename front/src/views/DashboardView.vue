@@ -11,6 +11,7 @@ import {
   type DashboardTypeDistributionResponse,
   type HealthTrendWindow
 } from '@/api/dashboard'
+import {ApiError} from '@/api/http'
 import DashboardKpiCards from '@/components/dashboard/DashboardKpiCards.vue'
 import CapacityWaterlineCard from '@/components/dashboard/CapacityWaterlineCard.vue'
 import TypeDistributionCard from '@/components/dashboard/TypeDistributionCard.vue'
@@ -57,6 +58,15 @@ async function loadOverview() {
     const data = await getDashboardOverview()
     if (isUnmounted || seq !== overviewSeq) return
     overview.value = data
+    const validIds = new Set(data.sources.map((source) => source.id))
+    if (typeSourceId.value !== null && !validIds.has(typeSourceId.value)) {
+      typeSourceId.value = null
+      void loadTypeDistribution()
+    }
+    if (trendSourceId.value !== null && !validIds.has(trendSourceId.value)) {
+      trendSourceId.value = null
+      void loadHealthTrend()
+    }
   } catch (err) {
     if (isUnmounted || seq !== overviewSeq) return
     overviewError.value = resolveErrorMessage(err)
@@ -76,6 +86,11 @@ async function loadTypeDistribution() {
     typeDistribution.value = data
   } catch (err) {
     if (isUnmounted || seq !== typeSeq) return
+    if (err instanceof ApiError && err.code === 404 && sourceId !== null) {
+      typeSourceId.value = null
+      void loadTypeDistribution()
+      return
+    }
     typeError.value = resolveErrorMessage(err)
   } finally {
     if (!isUnmounted && seq === typeSeq) typeLoading.value = false
@@ -94,6 +109,11 @@ async function loadHealthTrend() {
     healthTrend.value = data
   } catch (err) {
     if (isUnmounted || seq !== trendSeq) return
+    if (err instanceof ApiError && err.code === 404 && sourceId !== null) {
+      trendSourceId.value = null
+      void loadHealthTrend()
+      return
+    }
     trendError.value = resolveErrorMessage(err)
   } finally {
     if (!isUnmounted && seq === trendSeq) trendLoading.value = false
@@ -187,12 +207,14 @@ onBeforeUnmount(() => {
     </el-card>
 
     <template v-else>
-      <el-card v-if="overviewError" shadow="never" class="section-state" role="alert">
-        <span>全景总览加载失败：{{ overviewError }}</span>
-        <el-button type="primary" native-type="button" @click="reloadOverview">重试加载总览</el-button>
+      <el-card v-if="overviewError" shadow="never" role="alert">
+        <div class="section-state-body">
+          <span>全景总览加载失败：{{ overviewError }}</span>
+          <el-button type="primary" native-type="button" @click="reloadOverview">重试加载总览</el-button>
+        </div>
       </el-card>
-      <el-card v-else-if="overviewLoading && !overview" shadow="never" class="section-state" role="status">
-        正在加载全景总览数据…
+      <el-card v-else-if="overviewLoading && !overview" shadow="never" role="status">
+        <div class="section-state-body">正在加载全景总览数据…</div>
       </el-card>
       <template v-else>
         <DashboardKpiCards :overview="overview" />
@@ -232,7 +254,7 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 
-.section-state {
+.section-state-body {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
