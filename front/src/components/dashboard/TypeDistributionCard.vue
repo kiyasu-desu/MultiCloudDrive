@@ -99,8 +99,10 @@ function goVfs() {
           <h2 class="section-title">文件类型分布</h2>
           <p class="section-subtitle">按 7 大语义分类统计活跃可达文件，支持空间与数量双维度对比。</p>
         </div>
-        <span v-if="scopeLabel" class="scope-badge">{{ scopeLabel }}</span>
-        <span v-if="loading && distribution" class="scope-badge">刷新中…</span>
+        <div class="header-meta">
+          <span v-if="scopeLabel" class="scope-badge">{{ scopeLabel }}</span>
+          <span v-if="loading && distribution && !error" class="scope-badge">刷新中…</span>
+        </div>
       </div>
     </template>
 
@@ -182,7 +184,7 @@ function goVfs() {
           <ul class="extension-list">
             <li
               v-for="ext in extensionItems"
-              :key="ext.extension || 'none'"
+              :key="ext.extension ? '.' + ext.extension : '__no_ext__'"
               class="extension-chip"
               :title="`${ext.valueText} · ${ext.percent}%`"
             >
@@ -200,6 +202,7 @@ function goVfs() {
 .card-header {display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px;}
 .section-title {margin: 0; font-size: 1rem; font-weight: 600; color: var(--mcd-text-primary);}
 .section-subtitle {margin: 4px 0 0; font-size: .8rem; color: var(--mcd-text-muted);}
+.header-meta {display: flex; flex-wrap: wrap; align-items: center; gap: 6px;}
 .scope-badge {padding: 2px 10px; border: 1px solid var(--mcd-border); border-radius: 999px; font-size: .78rem; color: var(--mcd-text-secondary);}
 .type-toolbar {display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-block-end: 16px;}
 .source-select {inline-size: 220px;}

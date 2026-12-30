@@ -21,6 +21,8 @@ let chart: EChartsInstance | null = null
 let resizeObserver: ResizeObserver | null = null
 let motionQuery: MediaQueryList | null = null
 let reducedMotion = false
+let resizeRafId: number | null = null
+let isUnmounted = false
 
 function applyOption(option: DashboardChartOption) {
   if (!chart) {
@@ -30,8 +32,31 @@ function applyOption(option: DashboardChartOption) {
   chart.setOption(nextOption, {notMerge: true})
 }
 
-function handleResize() {
-  chart?.resize()
+function scheduleResize() {
+  if (isUnmounted || !chart) {
+    return
+  }
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    if (resizeRafId !== null) {
+      return
+    }
+    resizeRafId = window.requestAnimationFrame(() => {
+      resizeRafId = null
+      if (!isUnmounted) {
+        chart?.resize()
+      }
+    })
+    return
+  }
+  chart.resize()
+}
+
+function handleResizeObserver(entries: ResizeObserverEntry[]) {
+  const rect = entries?.[0]?.contentRect
+  if (rect && rect.width === 0 && rect.height === 0) {
+    return
+  }
+  scheduleResize()
 }
 
 function handleMotionChange(event?: MediaQueryListEvent) {
@@ -53,26 +78,31 @@ onMounted(() => {
   applyOption(props.option)
 
   if (typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(handleResize)
+    resizeObserver = new ResizeObserver(handleResizeObserver)
     resizeObserver.observe(containerRef.value)
   } else if (typeof window !== 'undefined') {
-    window.addEventListener('resize', handleResize)
+    window.addEventListener('resize', scheduleResize)
   }
 })
 
+// 调用方均通过 computed 返回新 Option 引用，使用浅监听避免遍历高频采样点数组
 watch(
   () => props.option,
   (nextOption) => {
     applyOption(nextOption)
-  },
-  {deep: true}
+  }
 )
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  if (resizeRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(resizeRafId)
+    resizeRafId = null
+  }
   resizeObserver?.disconnect()
   resizeObserver = null
   if (typeof window !== 'undefined') {
-    window.removeEventListener('resize', handleResize)
+    window.removeEventListener('resize', scheduleResize)
   }
   motionQuery?.removeEventListener?.('change', handleMotionChange)
   motionQuery = null
