@@ -15,6 +15,7 @@ import {listSources, type StorageSourceResponse} from '@/api/sources'
 import DedupFunnelOverview from '@/components/dedup/DedupFunnelOverview.vue'
 import DedupGroupListPanel from '@/components/dedup/DedupGroupListPanel.vue'
 import {DEDUP_POLL_INTERVAL_MS} from '@/utils/dedup'
+import type {RecycleSnapshotTab} from '@/utils/recycleSnapshot'
 
 const MAX_POLL_ERROR_RETRIES = 3
 
@@ -245,6 +246,10 @@ function handleCleanBusyChange(busy: boolean) {
   dedupMutationBusy.value = busy
 }
 
+function handleOpenRecycleTab(tab: RecycleSnapshotTab) {
+  void router.push({path: '/recycle', query: {tab}})
+}
+
 function handleRefreshAll() {
   void refreshSources()
   void refreshTasks(false)
@@ -334,6 +339,7 @@ onBeforeUnmount(() => {
         :sources="sources"
         :scanning="hasRunningTask || startingScan"
         @clean-busy-change="handleCleanBusyChange"
+        @open-recycle-tab="handleOpenRecycleTab"
       />
       <p v-else class="placeholder-copy">
         完成一次跨源查重扫描后，可在此对比冗余副本、在线预览并安全移入虚拟回收站。

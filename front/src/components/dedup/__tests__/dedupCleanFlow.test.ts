@@ -10,6 +10,7 @@ import type {
   DedupTaskResponse
 } from '@/api/dedup'
 import type {StorageSourceResponse} from '@/api/sources'
+import type {SnapshotRollbackResponse} from '@/api/snapshots'
 
 const apiMocks = vi.hoisted(() => ({
   listDedupGroups: vi.fn(),
@@ -267,6 +268,18 @@ function makeCleanResponse(overrides: Partial<DedupCleanResponse> = {}): DedupCl
   }
 }
 
+function makeRollbackResponse(overrides: Partial<SnapshotRollbackResponse> = {}): SnapshotRollbackResponse {
+  return {
+    batchId: '11111111-2222-3333-4444-555555555555',
+    opType: 'DEDUP_CLEAN',
+    restoredCount: 3,
+    cascadedDescendantCount: 0,
+    fallbackToRootCount: 0,
+    rolledBackAt: '2026-12-30T10:05:00Z',
+    ...overrides
+  }
+}
+
 function createDeferred<T>() {
   let resolve!: (value: T) => void
   let reject!: (reason?: unknown) => void
@@ -506,6 +519,71 @@ describe('DedupGroupListPanel 安全清洗与互斥交互', () => {
     expect(dialogWrapper.findComponent({name: 'DedupCleanConfirmDialog'}).props('disabled')).toBe(true)
     expect(findButton(dialogWrapper, '确认安全清理').attributes('disabled')).toBeDefined()
   })
+
+  it('shows inline rollback error, blocks duplicate undo while busy, supports fallback warning and dismiss', async () => {
+    apiMocks.listDedupGroups.mockResolvedValue(makePage())
+    apiMocks.cleanDedupItems.mockResolvedValue(makeCleanResponse())
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: [], scanning: false}
+    })
+    await flushPromises()
+    await wrapper.find('button[aria-label="清理冗余簇 #102 的非推荐副本"]').trigger('click')
+    await findButton(wrapper, '确认安全清理').trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    const banner = wrapper.find('.undo-banner')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('批次 11111111')
+    expect(banner.find('.el-tag-stub').attributes('title')).toBe(
+      '11111111-2222-3333-4444-555555555555'
+    )
+
+    await wrapper.setProps({scanning: true})
+    expect(findButton(wrapper, '立即撤销').attributes('disabled')).toBeDefined()
+    await wrapper.setProps({scanning: false})
+    expect(findButton(wrapper, '立即撤销').attributes('disabled')).toBeUndefined()
+
+    apiMocks.rollbackSnapshotBatch.mockRejectedValueOnce(new Error('批次节点状态已变化，暂不可回滚'))
+    await findButton(wrapper, '立即撤销').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.undo-banner-error').text()).toContain('批次节点状态已变化，暂不可回滚')
+    expect(wrapper.find('.undo-banner').exists()).toBe(true)
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
+    expect(findButton(wrapper, '立即撤销').attributes('disabled')).toBeUndefined()
+
+    apiMocks.rollbackSnapshotBatch.mockResolvedValueOnce(makeRollbackResponse({fallbackToRootCount: 1}))
+    await findButton(wrapper, '立即撤销').trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(apiMocks.messageWarning).toHaveBeenCalledWith(
+      '已回滚查重清理操作（3 项），1 项因原父目录失效已回退至根目录 /'
+    )
+    expect(wrapper.find('.undo-banner').exists()).toBe(false)
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+
+    apiMocks.cleanDedupItems.mockResolvedValueOnce(makeCleanResponse())
+    apiMocks.listDedupGroups.mockClear()
+    const dismissWrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+    await findButton(dismissWrapper, '智能选中本页非推荐项').trigger('click')
+    await flushPromises()
+    await findButton(dismissWrapper, '安全清理选中项（3）').trigger('click')
+    await findButton(dismissWrapper, '确认安全清理').trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(dismissWrapper.find('.undo-banner').exists()).toBe(true)
+    apiMocks.rollbackSnapshotBatch.mockClear()
+    await dismissWrapper.find('button[aria-label="关闭撤销提示"]').trigger('click')
+    expect(dismissWrapper.find('.undo-banner').exists()).toBe(false)
+    expect(apiMocks.rollbackSnapshotBatch).not.toHaveBeenCalled()
+  })
 })
 
 describe('DedupCenterView 清洗与扫描互斥', () => {
@@ -516,6 +594,7 @@ describe('DedupCenterView 清洗与扫描互斥', () => {
     apiMocks.listDedupTasks.mockReset()
     apiMocks.getDedupTask.mockReset()
     apiMocks.triggerDedupScan.mockReset()
+    apiMocks.rollbackSnapshotBatch.mockReset()
     apiMocks.listSources.mockReset()
   })
 
@@ -542,6 +621,51 @@ describe('DedupCenterView 清洗与扫描互斥', () => {
     deferred.resolve(makeCleanResponse())
     await flushPromises()
     await flushPromises()
+    expect(findButton(wrapper, '开始精确查重').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('shows clean undo banner with batchId, navigation shortcuts and rollback refresh', async () => {
+    const task = makeTask()
+    const batchId = 'ABCDEF12-3456-7890-ABCD-EF1234567890'
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValue([task])
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({task}))
+    apiMocks.cleanDedupItems.mockResolvedValue(makeCleanResponse({batchId}))
+    const undoDeferred = createDeferred<SnapshotRollbackResponse>()
+    apiMocks.rollbackSnapshotBatch.mockReturnValueOnce(undoDeferred.promise)
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+    await findButton(wrapper, '智能选中本页非推荐项').trigger('click')
+    await flushPromises()
+    await findButton(wrapper, '安全清理选中项（3）').trigger('click')
+    await findButton(wrapper, '确认安全清理').trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    const banner = wrapper.find('.undo-banner')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('已安全清理 3 个冗余副本（涉及 2 组），预计可释放 12 KB')
+    expect(banner.text()).toContain('批次 ABCDEF12')
+    expect(banner.find('.el-tag-stub').attributes('title')).toBe(batchId)
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
+
+    await findButton(wrapper, '前往回收站').trigger('click')
+    expect(apiMocks.push).toHaveBeenCalledWith({path: '/recycle', query: {tab: 'recycle'}})
+    await findButton(wrapper, '查看操作快照').trigger('click')
+    expect(apiMocks.push).toHaveBeenCalledWith({path: '/recycle', query: {tab: 'snapshots'}})
+
+    await findButton(wrapper, '立即撤销').trigger('click')
+    expect(apiMocks.rollbackSnapshotBatch).toHaveBeenCalledWith(batchId)
+    expect(findButton(wrapper, '开始精确查重').attributes('disabled')).toBeDefined()
+
+    undoDeferred.resolve(makeRollbackResponse({batchId}))
+    await flushPromises()
+    await flushPromises()
+    expect(apiMocks.messageSuccess).toHaveBeenCalledWith('已回滚查重清理操作（3 项）')
+    expect(wrapper.find('.undo-banner').exists()).toBe(false)
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(3)
     expect(findButton(wrapper, '开始精确查重').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
