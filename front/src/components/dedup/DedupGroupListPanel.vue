@@ -112,7 +112,33 @@ const undoError = ref('')
 
 let loadSeq = 0
 let searchDebounceTimer: number | null = null
+let lastQueriedKeyword = ''
 let isUnmounted = false
+
+function createEmptyPageData(currentPageSize: number): DedupGroupPageResponse {
+  return {
+    task: null,
+    summary: {
+      totalGroups: 0,
+      pendingGroups: 0,
+      resolvedGroups: 0,
+      initialReclaimableBytes: 0,
+      remainingReclaimableBytes: 0
+    },
+    page: 1,
+    pageSize: currentPageSize,
+    total: 0,
+    items: []
+  }
+}
+
+function closeCleanDialogIfIdle() {
+  if (cleanSubmitting.value) return
+  cleanDialogVisible.value = false
+  pendingCleanItemIds.value = []
+  pendingCleanSummary.value = null
+  cleanError.value = ''
+}
 
 const activeSort = computed<DedupGroupSortOption>(
   () => DEDUP_GROUP_SORT_OPTIONS.find((item) => item.value === sortKey.value) ?? DEDUP_GROUP_SORT_OPTIONS[0]
@@ -134,8 +160,9 @@ const selectionSummary = computed(() =>
 const cleanLocked = computed(
   () => props.scanning || cleanSubmitting.value || undoSubmitting.value
 )
+const interactionLocked = computed(() => loading.value || cleanLocked.value)
 const canSmartSelect = computed(
-  () => !loading.value && !cleanLocked.value && pageData.value.items.length > 0
+  () => !interactionLocked.value && pageData.value.items.length > 0
 )
 
 function getNodeStatusMetaSafe(status: VirtualNodeStatus | string | null | undefined): StatusBadgeMeta {
@@ -157,13 +184,15 @@ function clearSearchTimer() {
 }
 
 async function loadGroups() {
+  clearSearchTimer()
+  lastQueriedKeyword = keyword.value.trim()
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
     const response = await listDedupGroups({
       taskId: props.taskId ?? undefined,
-      keyword: keyword.value.trim() || undefined,
+      keyword: lastQueriedKeyword || undefined,
       storageSourceId: storageSourceFilter.value === ALL_SCOPE_VALUE ? undefined : storageSourceFilter.value,
       status: statusFilter.value,
       sortBy: activeSort.value.sortBy,
@@ -181,6 +210,7 @@ async function loadGroups() {
     page.value = response.page
     pageSize.value = response.pageSize
     resetSelectionAndPreview()
+    closeCleanDialogIfIdle()
   } catch (err) {
     if (seq !== loadSeq || isUnmounted) return
     loadError.value = err instanceof Error ? err.message : '加载冗余簇列表失败，请检查后端服务状态'
@@ -193,6 +223,9 @@ async function loadGroups() {
 
 function handleKeywordInput() {
   clearSearchTimer()
+  if (keyword.value.trim() === lastQueriedKeyword) {
+    return
+  }
   searchDebounceTimer = window.setTimeout(() => {
     page.value = 1
     void loadGroups()
@@ -292,7 +325,7 @@ function getSelectionGuard(
 }
 
 function handleToggleSelection(itemId: number, checked: boolean) {
-  if (cleanLocked.value) return
+  if (interactionLocked.value) return
   const next = checked
     ? [...selectedItemIds.value, itemId]
     : selectedItemIds.value.filter((id) => id !== itemId)
@@ -301,7 +334,7 @@ function handleToggleSelection(itemId: number, checked: boolean) {
 }
 
 function handleSmartSelect() {
-  if (cleanLocked.value) return
+  if (interactionLocked.value) return
   const result = selectRecommendedCleanItemIds(pageData.value.items, MAX_DEDUP_CLEAN_BATCH_SIZE)
   const pruned = pruneDedupSelection(result.itemIds, pageData.value.items)
   if (pruned.length === 0) {
@@ -318,13 +351,13 @@ function handleSmartSelect() {
 }
 
 function handleClearSelection() {
-  if (selectedItemIds.value.length === 0 || cleanLocked.value) return
+  if (selectedItemIds.value.length === 0 || interactionLocked.value) return
   selectedItemIds.value = []
   emitSelectionChange()
 }
 
 function isSelectionChoiceDisabled(group: DedupGroupResponse, item: DedupGroupItemResponse): boolean {
-  return cleanLocked.value || getSelectionGuard(group, item).disabled
+  return interactionLocked.value || getSelectionGuard(group, item).disabled
 }
 
 function getSelectionChoiceReason(
@@ -333,6 +366,7 @@ function getSelectionChoiceReason(
 ): string | undefined {
   const guard = getSelectionGuard(group, item)
   if (guard.reason) return guard.reason
+  if (loading.value) return '正在加载冗余簇列表，请稍候'
   return cleanLocked.value ? '当前正在执行扫描或清理操作，暂不可变更勾选' : undefined
 }
 
@@ -348,6 +382,7 @@ function canCleanGroup(group: DedupGroupResponse): boolean {
 function getGroupCleanGuard(group: DedupGroupResponse): string | null {
   if (group.activeFileCount < 2) return '该冗余簇仅剩 1 份活跃副本，禁止整组全删'
   if (!canCleanGroup(group)) return '暂无可清理的非推荐活跃副本'
+  if (loading.value) return '正在加载冗余簇列表，请稍候'
   if (props.scanning) return '查重扫描执行中，暂不可清理冗余副本'
   if (cleanSubmitting.value) return '正在执行冗余副本安全清理，请稍候'
   if (undoSubmitting.value) return '正在撤销清理回滚，请稍候'
@@ -362,7 +397,7 @@ function openCleanDialog(itemIds: number[], summary: DedupSelectionSummary) {
 }
 
 function handleOpenSelectionClean() {
-  if (cleanLocked.value) return
+  if (interactionLocked.value) return
   if (props.scanning) {
     ElMessage.warning('查重扫描执行中，暂不可清理冗余副本')
     return
@@ -385,7 +420,7 @@ function snapshotSummary(summary: DedupSelectionSummary): DedupSelectionSummary 
 }
 
 function handleOpenGroupClean(group: DedupGroupResponse) {
-  if (cleanLocked.value) return
+  if (interactionLocked.value) return
   if (props.scanning) {
     ElMessage.warning('查重扫描执行中，暂不可清理冗余副本')
     return
@@ -414,7 +449,7 @@ function handleCleanDialogVisibleChange(nextVisible: boolean) {
 }
 
 async function handleConfirmClean() {
-  if (cleanSubmitting.value || props.scanning) return
+  if (cleanSubmitting.value || props.scanning || loading.value) return
   const itemIds = pendingCleanItemIds.value
   const summary = pendingCleanSummary.value
   if (!summary || itemIds.length === 0) return
@@ -453,7 +488,7 @@ async function handleConfirmClean() {
 }
 
 async function handleUndoClean() {
-  if (!recentClean.value || cleanLocked.value) return
+  if (!recentClean.value || interactionLocked.value) return
   const batchId = recentClean.value.batchId
   undoSubmitting.value = true
   undoError.value = ''
@@ -519,6 +554,12 @@ watch(
   () => props.taskId,
   () => {
     clearSearchTimer()
+    resetSelectionAndPreview()
+    closeCleanDialogIfIdle()
+    recentClean.value = null
+    undoError.value = ''
+    loadError.value = ''
+    pageData.value = createEmptyPageData(pageSize.value)
     page.value = 1
     void loadGroups()
   }
@@ -567,7 +608,7 @@ defineExpose({
     </div>
 
     <div
-      v-if="recentClean"
+      v-if="recentClean && recentClean.taskId === props.taskId"
       class="undo-banner"
       role="status"
       aria-live="polite"
@@ -591,7 +632,7 @@ defineExpose({
           plain
           :icon="RefreshLeft"
           :loading="undoSubmitting"
-          :disabled="cleanLocked"
+          :disabled="interactionLocked"
           @click="handleUndoClean"
         >
           立即撤销
@@ -730,7 +771,7 @@ defineExpose({
           native-type="button"
           :icon="Delete"
           :loading="cleanSubmitting"
-          :disabled="!selectionSummary.canSubmit || cleanLocked"
+          :disabled="!selectionSummary.canSubmit || interactionLocked"
           @click="handleOpenSelectionClean"
         >
           安全清理选中项（{{ selectionSummary.selectedCount }}）
@@ -738,7 +779,7 @@ defineExpose({
         <el-button
           size="small"
           native-type="button"
-          :disabled="cleanLocked"
+          :disabled="interactionLocked"
           @click="handleClearSelection"
         >
           取消勾选
@@ -783,7 +824,7 @@ defineExpose({
       </p>
 
       <div
-        v-else
+        v-else-if="pageData.items.length > 0"
         class="group-list"
         role="region"
         aria-label="冗余簇副本对比列表"
@@ -824,7 +865,7 @@ defineExpose({
                 plain
                 native-type="button"
                 :icon="Delete"
-                :disabled="cleanLocked || !canCleanGroup(group)"
+                :disabled="interactionLocked || !canCleanGroup(group)"
                 :title="getGroupCleanGuard(group) ?? undefined"
                 :aria-label="`清理冗余簇 #${group.id} 的非推荐副本`"
                 @click="handleOpenGroupClean(group)"
@@ -956,7 +997,6 @@ defineExpose({
     </template>
 
     <VfsPreviewDialog
-      v-if="previewNode"
       :model-value="previewVisible"
       :node="previewNode"
       @update:model-value="handlePreviewVisibleChange"
@@ -969,7 +1009,7 @@ defineExpose({
       :affected-group-count="pendingCleanSummary.affectedGroupCount"
       :estimated-reclaimable-bytes="pendingCleanSummary.estimatedReclaimableBytes"
       :submitting="cleanSubmitting"
-      :disabled="cleanLocked"
+      :disabled="interactionLocked"
       :error="cleanError"
       @update:model-value="handleCleanDialogVisibleChange"
       @confirm="handleConfirmClean"

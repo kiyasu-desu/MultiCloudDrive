@@ -12,10 +12,12 @@ import type {StorageSourceResponse} from '@/api/sources'
 
 const apiMocks = vi.hoisted(() => ({
   listDedupGroups: vi.fn(),
+  cleanDedupItems: vi.fn(),
   listDedupTasks: vi.fn(),
   getDedupTask: vi.fn(),
   triggerDedupScan: vi.fn(),
   listSources: vi.fn(),
+  fetchTextPreview: vi.fn(),
   push: vi.fn(),
   messageSuccess: vi.fn(),
   messageWarning: vi.fn(),
@@ -28,9 +30,17 @@ vi.mock('@/api/dedup', async (importOriginal) => {
   return {
     ...actual,
     listDedupGroups: apiMocks.listDedupGroups,
+    cleanDedupItems: apiMocks.cleanDedupItems,
     listDedupTasks: apiMocks.listDedupTasks,
     getDedupTask: apiMocks.getDedupTask,
     triggerDedupScan: apiMocks.triggerDedupScan
+  }
+})
+vi.mock('@/utils/vfsPreview', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/utils/vfsPreview')>()
+  return {
+    ...actual,
+    fetchTextPreview: apiMocks.fetchTextPreview
   }
 })
 vi.mock('@/api/sources', () => ({listSources: apiMocks.listSources}))
@@ -200,6 +210,22 @@ const ElPaginationStub = defineComponent({
   }
 })
 
+const ElDialogStub = defineComponent({
+  name: 'ElDialog',
+  props: {modelValue: Boolean, title: String},
+  emits: ['update:modelValue'],
+  setup(props, {slots}) {
+    return () =>
+      props.modelValue
+        ? h('div', {class: 'el-dialog-stub', role: 'dialog'}, [
+            props.title ? h('h4', props.title) : null,
+            slots.default?.(),
+            slots.footer?.()
+          ])
+        : null
+  }
+})
+
 const VfsPreviewDialogStub = defineComponent({
   name: 'VfsPreviewDialog',
   props: {modelValue: Boolean, node: Object},
@@ -232,6 +258,7 @@ const mountOptions = {
       ElAlert: ElAlertStub,
       ElEmpty: ElEmptyStub,
       ElPagination: ElPaginationStub,
+      ElDialog: ElDialogStub,
       VfsPreviewDialog: VfsPreviewDialogStub
     }
   }
@@ -820,6 +847,221 @@ describe('DedupGroupListPanel 智能勾选、防全删守卫与在线预览', ()
     dialog.vm.$emit('update:modelValue', false)
     await nextTick()
     expect(wrapper.find('.vfs-preview-dialog-stub').exists()).toBe(false)
+  })
+
+  it('loads text preview content in real VfsPreviewDialog across repeated opens for txt and json', async () => {
+    apiMocks.fetchTextPreview.mockReset()
+    apiMocks.fetchTextPreview
+      .mockResolvedValueOnce({content: 'hello text file', loadedBytes: 15, totalBytes: 15, truncated: false, httpStatus: 206})
+      .mockResolvedValueOnce({content: '{"ok":true}', loadedBytes: 11, totalBytes: 11, truncated: false, httpStatus: 206})
+
+    const group = makeGroup({
+      fileSize: 128,
+      items: [
+        makeItem({
+          itemId: 1,
+          virtualNodeId: 601,
+          fileName: 'notes.txt',
+          logicalPath: '/docs/notes.txt',
+          mimeType: 'text/plain',
+          fileSize: 15
+        }),
+        makeItem({
+          itemId: 2,
+          virtualNodeId: 602,
+          fileName: 'config.json',
+          logicalPath: '/docs/config.json',
+          mimeType: 'application/json',
+          fileSize: 11
+        })
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({total: 1, items: [group]}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      global: {
+        stubs: {
+          ElButton: ElButtonStub,
+          ElCard: ElCardStub,
+          ElInput: ElInputStub,
+          ElSelect: ElSelectStub,
+          ElOption: ElOptionStub,
+          ElTag: ElTagStub,
+          ElCheckbox: ElCheckboxStub,
+          ElAlert: ElAlertStub,
+          ElEmpty: ElEmptyStub,
+          ElPagination: ElPaginationStub,
+          ElDialog: ElDialogStub,
+          ElIcon: true
+        }
+      },
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    const previewBtn = (itemId: number) =>
+      wrapper
+        .find(`tr[data-item-id="${itemId}"]`)
+        .findAll('button')
+        .find((button) => button.text().trim() === '预览')!
+
+    await previewBtn(1).trigger('click')
+    await flushPromises()
+    expect(apiMocks.fetchTextPreview).toHaveBeenCalledTimes(1)
+    expect(apiMocks.fetchTextPreview.mock.calls[0][0]).toBe(601)
+    expect(wrapper.text()).toContain('hello text file')
+
+    const dialog = wrapper.findComponent({name: 'VfsPreviewDialog'})
+    dialog.vm.$emit('update:modelValue', false)
+    await flushPromises()
+
+    await previewBtn(2).trigger('click')
+    await flushPromises()
+    expect(apiMocks.fetchTextPreview).toHaveBeenCalledTimes(2)
+    expect(apiMocks.fetchTextPreview.mock.calls[1][0]).toBe(602)
+    expect(wrapper.text()).toContain('{"ok":true}')
+    wrapper.unmount()
+  })
+
+  it('avoids duplicate requests on Element Plus clear->input sequence and cancels pending debounce on filter/page change', async () => {
+    vi.useFakeTimers()
+    apiMocks.listDedupGroups.mockResolvedValue(
+      makePage({
+        total: 30,
+        pageSize: 10,
+        items: [makeGroup({id: 1})]
+      })
+    )
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+    apiMocks.listDedupGroups.mockClear()
+
+    // 模拟 Element Plus ElInput 真实清空顺序：update:modelValue('') -> clear -> input('')
+    const elInput = wrapper.findComponent({name: 'ElInput'})
+    elInput.vm.$emit('update:modelValue', 'report')
+    elInput.vm.$emit('input', 'report')
+    await vi.advanceTimersByTimeAsync(260)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(1)
+    apiMocks.listDedupGroups.mockClear()
+
+    elInput.vm.$emit('update:modelValue', '')
+    elInput.vm.$emit('clear')
+    elInput.vm.$emit('input', '')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(1)
+    apiMocks.listDedupGroups.mockClear()
+
+    // 输入关键词后 250ms 内切换翻页，不得重发或把页码拉回第 1 页
+    elInput.vm.$emit('update:modelValue', 'draft')
+    elInput.vm.$emit('input', 'draft')
+    const pagination = wrapper.findComponent({name: 'ElPagination'})
+    pagination.vm.$emit('current-change', 2)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(1)
+    expect(apiMocks.listDedupGroups.mock.calls[0][0]).toEqual(
+      expect.objectContaining({page: 2, keyword: 'draft'})
+    )
+    wrapper.unmount()
+  })
+
+  it('clears stale items/selection/dialog/undo banner on taskId change and hides old list on failure', async () => {
+    const group11 = makeGroup({
+      id: 111,
+      items: [
+        makeItem({itemId: 1, recommended: true, fileName: 'task11-a.pdf', logicalPath: '/task11-a.pdf'}),
+        makeItem({itemId: 2, fileName: 'task11-b.pdf', logicalPath: '/task11-b.pdf'})
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValueOnce(makePage({task: makeTask({id: 11}), total: 1, items: [group11]}))
+    apiMocks.cleanDedupItems.mockResolvedValueOnce({
+      taskId: 11,
+      batchId: '11111111-2222-3333-4444-555555555555',
+      cleanedCount: 1,
+      affectedGroupCount: 1,
+      estimatedReclaimableBytes: 4096
+    })
+    apiMocks.listDedupGroups.mockResolvedValueOnce(makePage({task: makeTask({id: 11}), total: 1, items: [group11]}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    await wrapper.find('button[aria-label="清理冗余簇 #111 的非推荐副本"]').trigger('click')
+    await findButton(wrapper, '确认安全清理').trigger('click')
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('.undo-banner').exists()).toBe(true)
+
+    await wrapper.find('button[aria-label="清理冗余簇 #111 的非推荐副本"]').trigger('click')
+    expect(wrapper.findComponent({name: 'DedupCleanConfirmDialog'}).exists()).toBe(true)
+
+    let rejectTask12!: (reason?: unknown) => void
+    apiMocks.listDedupGroups.mockReturnValueOnce(
+      new Promise<DedupGroupPageResponse>((_, reject) => {
+        rejectTask12 = reject
+      })
+    )
+
+    await wrapper.setProps({taskId: 12})
+    await nextTick()
+    expect(wrapper.findComponent({name: 'DedupCleanConfirmDialog'}).exists()).toBe(false)
+    expect(wrapper.find('.undo-banner').exists()).toBe(false)
+    expect(wrapper.findAll('.group-card')).toHaveLength(0)
+
+    rejectTask12(new Error('任务 #12 查询失败'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('任务 #12 查询失败')
+    expect(wrapper.findAll('.group-card')).toHaveLength(0)
+    expect(wrapper.find('.group-list').exists()).toBe(false)
+    expect(wrapper.find('.undo-banner').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('disables checkboxes and cleanup actions while list groups request is loading', async () => {
+    const group = makeGroup({
+      id: 101,
+      items: [
+        makeItem({itemId: 1, recommended: true}),
+        makeItem({itemId: 2, fileName: 'copy.pdf', logicalPath: '/bak/copy.pdf'})
+      ]
+    })
+    let resolveRefresh!: (value: DedupGroupPageResponse) => void
+    apiMocks.listDedupGroups
+      .mockResolvedValueOnce(makePage({total: 1, items: [group]}))
+      .mockReturnValueOnce(
+        new Promise<DedupGroupPageResponse>((resolve) => {
+          resolveRefresh = resolve
+        })
+      )
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    await wrapper.find('tr[data-item-id="2"] input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    await findButton(wrapper, '刷新列表').trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('tr[data-item-id="2"] input[type="checkbox"]').attributes('disabled')).toBeDefined()
+    expect(findButton(wrapper, '安全清理选中项（1）').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('button[aria-label="清理冗余簇 #101 的非推荐副本"]').attributes('disabled')).toBeDefined()
+
+    resolveRefresh(makePage({total: 1, items: [group]}))
+    await flushPromises()
+    wrapper.unmount()
   })
 })
 
