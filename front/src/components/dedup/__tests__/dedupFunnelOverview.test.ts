@@ -72,6 +72,7 @@ const ElButtonStub = defineComponent({
         'button',
         {
           type: props.nativeType ?? 'button',
+          'data-loading': props.loading ? 'true' : 'false',
           disabled: props.disabled || props.loading,
           onClick: (e: MouseEvent) => {
             if (!props.disabled && !props.loading) emit('click', e)
@@ -160,7 +161,8 @@ const mountOptions = {
       ElEmpty: ElEmptyStub,
       ElInput: true,
       ElCheckbox: true,
-      ElPagination: true
+      ElPagination: true,
+      VfsPreviewDialog: true
     }
   }
 }
@@ -353,6 +355,92 @@ describe('DedupFunnelOverview', () => {
     })
     expect(empty.find('.el-empty-stub').exists()).toBe(true)
   })
+
+  it('shows placeholder instead of fake 100% filter rates for incomplete RUNNING and FAILED stages', () => {
+    const runningL2 = mount(DedupFunnelOverview, {
+      ...mountOptions,
+      props: {
+        task: makeTask({
+          status: 'RUNNING',
+          scannedFiles: 400,
+          l1Candidates: 120,
+          l2Candidates: 0,
+          duplicateGroups: 0,
+          reclaimableBytes: 0,
+          finishedAt: null,
+          durationMs: null
+        }),
+        tasks: [],
+        sources: [],
+        selectedScopeSourceId: null,
+        selectedTaskId: 7,
+        hasRunningTask: true,
+        startingScan: false,
+        loadingTasks: false
+      }
+    })
+
+    expect(runningL2.text()).not.toContain('100%')
+    expect(runningL2.text()).toContain('70%')
+    expect(runningL2.text()).toContain('L2 计算中…')
+    expect(runningL2.text()).toContain('等待 L2 分段快哈希完成')
+    expect(runningL2.text()).toContain('等待 L3 精确核验完成')
+    const l2Bars = runningL2.findAll('progress.stage-progress')
+    expect(l2Bars).toHaveLength(2)
+    expect(l2Bars[0].attributes('value')).toBe('30')
+    expect(l2Bars[1].attributes('value')).toBeUndefined()
+
+    const failedL2 = mount(DedupFunnelOverview, {
+      ...mountOptions,
+      props: {
+        task: makeTask({
+          status: 'FAILED',
+          scannedFiles: 400,
+          l1Candidates: 120,
+          l2Candidates: 0,
+          duplicateGroups: 0,
+          reclaimableBytes: 0,
+          errorMessage: '读取超时'
+        }),
+        tasks: [],
+        sources: [],
+        selectedScopeSourceId: null,
+        selectedTaskId: 7,
+        hasRunningTask: false,
+        startingScan: false,
+        loadingTasks: false
+      }
+    })
+
+    expect(failedL2.text()).not.toContain('100%')
+    expect(failedL2.text()).toContain('L2 阶段未完成')
+    expect(failedL2.text()).toContain('任务异常中断，未生成冗余簇结果')
+    expect(failedL2.findAll('progress.stage-progress')).toHaveLength(1)
+  })
+
+  it('locks task/scope/refresh controls during mutationBusy without showing loading spinner on scan button', () => {
+    const wrapper = mount(DedupFunnelOverview, {
+      ...mountOptions,
+      props: {
+        task: makeTask(),
+        tasks: [makeTask()],
+        sources: [makeSource()],
+        selectedScopeSourceId: null,
+        selectedTaskId: 7,
+        hasRunningTask: false,
+        startingScan: false,
+        mutationBusy: true,
+        loadingTasks: false
+      }
+    })
+
+    const scanBtn = findButton(wrapper, '开始精确查重')
+    expect(scanBtn.attributes('disabled')).toBeDefined()
+    expect(scanBtn.attributes('data-loading')).toBe('false')
+    expect(wrapper.find('select[aria-label="选择查重扫描范围"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('select[aria-label="切换历史查重任务"]').attributes('disabled')).toBeDefined()
+    expect(findButton(wrapper, '刷新状态').attributes('disabled')).toBeDefined()
+  })
 })
 
 describe('DedupCenterView polling lifecycle', () => {
@@ -449,7 +537,135 @@ describe('DedupCenterView polling lifecycle', () => {
 
     expect(apiMocks.messageWarning).toHaveBeenCalledWith('当前已有正在执行的查重任务')
     expect(apiMocks.listDedupTasks).toHaveBeenCalledTimes(2)
+    expect(apiMocks.listSources).toHaveBeenCalledTimes(2)
     expect(wrapper.find('progress.scan-progress').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('prevents stale listDedupTasks response from overwriting a newly started RUNNING task', async () => {
+    const oldDone = makeTask({id: 5, status: 'COMPLETED'})
+    const newRunning = makeTask({id: 12, status: 'RUNNING', scannedFiles: 10, l1Candidates: 0, l2Candidates: 0, finishedAt: null, durationMs: null})
+    let resolveStaleRefresh!: (value: DedupTaskResponse[]) => void
+    const staleRefreshPromise = new Promise<DedupTaskResponse[]>((resolve) => {
+      resolveStaleRefresh = resolve
+    })
+
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValueOnce([oldDone]).mockReturnValueOnce(staleRefreshPromise)
+    apiMocks.triggerDedupScan.mockResolvedValueOnce(newRunning)
+    apiMocks.getDedupTask.mockResolvedValueOnce(newRunning)
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+
+    await findButton(wrapper, '刷新状态').trigger('click')
+    await findButton(wrapper, '开始精确查重').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('progress.scan-progress').exists()).toBe(true)
+    expect(findButton(wrapper, '刷新数据').attributes('disabled')).toBeUndefined()
+
+    resolveStaleRefresh([oldDone])
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('任务 #12')
+    expect(wrapper.find('progress.scan-progress').exists()).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).toHaveBeenCalledWith(12)
+    wrapper.unmount()
+  })
+
+  it('refreshes group panel when staying on same COMPLETED task and avoids double request when task switches', async () => {
+    const task11 = makeTask({id: 11, status: 'COMPLETED'})
+    const task12 = makeTask({id: 12, status: 'COMPLETED'})
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks
+      .mockResolvedValueOnce([task11])
+      .mockResolvedValueOnce([task11])
+      .mockResolvedValueOnce([task12])
+    apiMocks.listDedupGroups.mockClear()
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(1)
+
+    await findButton(wrapper, '刷新数据').trigger('click')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
+
+    await findButton(wrapper, '刷新数据').trigger('click')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(3)
+    expect(apiMocks.listDedupGroups).toHaveBeenLastCalledWith(
+      expect.objectContaining({taskId: 12})
+    )
+    wrapper.unmount()
+  })
+
+  it('stops polling after 3 consecutive failures and resumes after clicking refresh', async () => {
+    const running = makeTask({id: 7, status: 'RUNNING', finishedAt: null, durationMs: null})
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValue([running])
+    apiMocks.getDedupTask.mockRejectedValue(new Error('网络波动'))
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+
+    for (let i = 0; i < 3; i += 1) {
+      await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+      await flushPromises()
+    }
+    expect(apiMocks.getDedupTask).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).toContain('已停止自动轮询')
+
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).toHaveBeenCalledTimes(3)
+
+    apiMocks.getDedupTask.mockResolvedValueOnce(makeTask({id: 7, status: 'COMPLETED'}))
+    await findButton(wrapper, '刷新状态').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+    await flushPromises()
+    expect(apiMocks.getDedupTask).toHaveBeenCalledTimes(4)
+    wrapper.unmount()
+  })
+
+  it('refreshes sources on terminal poll state and clears selectedScopeSourceId when source becomes DISABLED', async () => {
+    const onlineS2 = makeSource({id: 2, name: 'S3 备份', sourceType: 'S3', healthStatus: 'ONLINE'})
+    const disabledS2 = makeSource({id: 2, name: 'S3 备份', sourceType: 'S3', healthStatus: 'DISABLED'})
+    const running = makeTask({id: 9, status: 'RUNNING', finishedAt: null, durationMs: null})
+    const done = makeTask({id: 9, status: 'COMPLETED'})
+
+    apiMocks.listSources
+      .mockResolvedValueOnce([makeSource({id: 1}), onlineS2])
+      .mockResolvedValueOnce([makeSource({id: 1}), disabledS2])
+    apiMocks.listDedupTasks.mockResolvedValueOnce([done]).mockResolvedValueOnce([done])
+    apiMocks.triggerDedupScan.mockRejectedValueOnce(new ApiError(409, '存储源已停用'))
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+
+    const scopeSelect = wrapper.find('select[aria-label="选择查重扫描范围"]')
+    await scopeSelect.setValue('2')
+    await findButton(wrapper, '开始精确查重').trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.listSources).toHaveBeenCalledTimes(2)
+    expect((scopeSelect.element as HTMLSelectElement).value).toBe('ALL')
+
+    apiMocks.triggerDedupScan.mockResolvedValueOnce(running)
+    apiMocks.getDedupTask.mockResolvedValueOnce(done)
+    apiMocks.listSources.mockResolvedValueOnce([makeSource({id: 1}), disabledS2])
+    apiMocks.listDedupTasks.mockResolvedValueOnce([done])
+    await findButton(wrapper, '开始精确查重').trigger('click')
+    await flushPromises()
+    expect(apiMocks.triggerDedupScan).toHaveBeenLastCalledWith(undefined)
+
+    await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+    await flushPromises()
+    expect(apiMocks.listSources).toHaveBeenCalledTimes(3)
     wrapper.unmount()
   })
 })

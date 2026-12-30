@@ -127,6 +127,9 @@ describe('computeDedupFunnelMetrics', () => {
       l2Candidates: 0,
       duplicateGroups: 0,
       reclaimableBytes: 0,
+      l1Completed: false,
+      l2Completed: false,
+      l3Completed: false,
       l1FilteredCount: 0,
       l1FilterRate: 0,
       l1RetentionPercent: 0,
@@ -143,6 +146,9 @@ describe('computeDedupFunnelMetrics', () => {
       l2Candidates: 0,
       duplicateGroups: 4,
       reclaimableBytes: 4096,
+      l1Completed: true,
+      l2Completed: true,
+      l3Completed: true,
       l1FilteredCount: 0,
       l1FilterRate: 0,
       l1RetentionPercent: 0,
@@ -161,6 +167,9 @@ describe('computeDedupFunnelMetrics', () => {
       l2Candidates: 15,
       duplicateGroups: 4,
       reclaimableBytes: 4096,
+      l1Completed: true,
+      l2Completed: true,
+      l3Completed: true,
       l1FilteredCount: 60,
       l1FilterRate: 60,
       l1RetentionPercent: 40,
@@ -169,6 +178,73 @@ describe('computeDedupFunnelMetrics', () => {
       l2RetentionPercent: 15,
       overallPreL3FilterRate: 85
     })
+  })
+
+  it('does not treat placeholder zero l2Candidates as 100% filtered when RUNNING or FAILED', () => {
+    const runningInit = computeDedupFunnelMetrics(
+      makeTask({status: 'RUNNING', scannedFiles: 0, l1Candidates: 0, l2Candidates: 0, duplicateGroups: 0, reclaimableBytes: 0})
+    )
+    expect(runningInit.l1Completed).toBe(false)
+    expect(runningInit.l2Completed).toBe(false)
+    expect(runningInit.l3Completed).toBe(false)
+    expect(runningInit.l1FilterRate).toBe(0)
+    expect(runningInit.l2FilterRate).toBe(0)
+    expect(runningInit.overallPreL3FilterRate).toBe(0)
+
+    const runningL2 = computeDedupFunnelMetrics(
+      makeTask({status: 'RUNNING', scannedFiles: 400, l1Candidates: 120, l2Candidates: 0, duplicateGroups: 0, reclaimableBytes: 0})
+    )
+    expect(runningL2.l1Completed).toBe(true)
+    expect(runningL2.l2Completed).toBe(false)
+    expect(runningL2.l3Completed).toBe(false)
+    expect(runningL2.l1FilteredCount).toBe(280)
+    expect(runningL2.l1FilterRate).toBe(70)
+    expect(runningL2.l2FilteredCount).toBe(0)
+    expect(runningL2.l2FilterRate).toBe(0)
+    expect(runningL2.overallPreL3FilterRate).toBe(0)
+
+    const runningL3 = computeDedupFunnelMetrics(
+      makeTask({status: 'RUNNING', scannedFiles: 400, l1Candidates: 120, l2Candidates: 30, duplicateGroups: 0, reclaimableBytes: 0})
+    )
+    expect(runningL3.l1Completed).toBe(true)
+    expect(runningL3.l2Completed).toBe(true)
+    expect(runningL3.l3Completed).toBe(false)
+    expect(runningL3.l2FilteredCount).toBe(90)
+    expect(runningL3.l2FilterRate).toBe(75)
+    expect(runningL3.overallPreL3FilterRate).toBe(92.5)
+
+    const failedL1 = computeDedupFunnelMetrics(
+      makeTask({status: 'FAILED', scannedFiles: 0, l1Candidates: 0, l2Candidates: 0})
+    )
+    expect(failedL1.l1Completed).toBe(false)
+    expect(failedL1.l2Completed).toBe(false)
+    expect(failedL1.l3Completed).toBe(false)
+
+    const failedL2 = computeDedupFunnelMetrics(
+      makeTask({status: 'FAILED', scannedFiles: 400, l1Candidates: 120, l2Candidates: 0})
+    )
+    expect(failedL2.l1Completed).toBe(true)
+    expect(failedL2.l2Completed).toBe(false)
+    expect(failedL2.l3Completed).toBe(false)
+    expect(failedL2.l2FilterRate).toBe(0)
+    expect(failedL2.overallPreL3FilterRate).toBe(0)
+
+    const failedL3 = computeDedupFunnelMetrics(
+      makeTask({status: 'FAILED', scannedFiles: 400, l1Candidates: 120, l2Candidates: 30})
+    )
+    expect(failedL3.l1Completed).toBe(true)
+    expect(failedL3.l2Completed).toBe(true)
+    expect(failedL3.l3Completed).toBe(false)
+    expect(failedL3.overallPreL3FilterRate).toBe(92.5)
+
+    const completedZeroL2 = computeDedupFunnelMetrics(
+      makeTask({status: 'COMPLETED', scannedFiles: 400, l1Candidates: 120, l2Candidates: 0, duplicateGroups: 0, reclaimableBytes: 0})
+    )
+    expect(completedZeroL2.l1Completed).toBe(true)
+    expect(completedZeroL2.l2Completed).toBe(true)
+    expect(completedZeroL2.l3Completed).toBe(true)
+    expect(completedZeroL2.l2FilterRate).toBe(100)
+    expect(completedZeroL2.overallPreL3FilterRate).toBe(100)
   })
 
   it('clamps out-of-range or negative metrics safely', () => {
@@ -394,6 +470,7 @@ describe('dedup selection guards and smart recommendation', () => {
       selectedCount: 0,
       affectedGroupCount: 0,
       estimatedReclaimableBytes: 0,
+      isUpperBoundEstimate: false,
       violatedGroupIds: [],
       exceedsBatchLimit: false,
       canSubmit: false,
@@ -405,11 +482,29 @@ describe('dedup selection guards and smart recommendation', () => {
       selectedCount: 3,
       affectedGroupCount: 2,
       estimatedReclaimableBytes: 1024,
+      isUpperBoundEstimate: false,
       violatedGroupIds: [],
       exceedsBatchLimit: false,
       canSubmit: true,
       blockingReason: null
     })
+
+    // 含共享物理对象且部分勾选时，标注为至多可释放上限估算
+    expect(summarizeDedupSelection([4], [gNormal]).isUpperBoundEstimate).toBe(true)
+    expect(summarizeDedupSelection([4, 5], [gNormal]).isUpperBoundEstimate).toBe(false)
+    expect(summarizeDedupSelection([2], [gShared]).isUpperBoundEstimate).toBe(false)
+
+    const gOrdinary = makeGroup({
+      id: 3,
+      fileSize: 1024,
+      remainingReclaimableBytes: 2048,
+      items: [
+        makeItem({itemId: 6, groupId: 3, virtualNodeId: 16, recommended: true}),
+        makeItem({itemId: 7, groupId: 3, virtualNodeId: 17}),
+        makeItem({itemId: 8, groupId: 3, virtualNodeId: 18})
+      ]
+    })
+    expect(summarizeDedupSelection([7], [gOrdinary]).isUpperBoundEstimate).toBe(false)
 
     const violated = summarizeDedupSelection([1, 2], [gShared, gNormal])
     expect(violated.violatedGroupIds).toEqual([1])
@@ -420,6 +515,23 @@ describe('dedup selection guards and smart recommendation', () => {
     expect(exceeded.exceedsBatchLimit).toBe(true)
     expect(exceeded.canSubmit).toBe(false)
     expect(exceeded.blockingReason).toContain('2')
+  })
+
+  it('blocks unknown non-ACTIVE nodeStatus in both selection and preview guards', () => {
+    const unknownItem = makeItem({itemId: 99, nodeStatus: 'UNKNOWN' as never})
+    const activeItem = makeItem({itemId: 100, nodeStatus: 'ACTIVE'})
+    const activeItem2 = makeItem({itemId: 101, nodeStatus: 'ACTIVE'})
+    const group = makeGroup({items: [unknownItem, activeItem, activeItem2], activeFileCount: 2})
+
+    expect(getDedupItemSelectionGuard(group, unknownItem, [])).toEqual({
+      selectable: false,
+      disabled: true,
+      reason: '该副本当前非活跃状态，无法清理'
+    })
+    expect(getDedupItemPreviewGuard(unknownItem)).toEqual({
+      previewable: false,
+      reason: '该副本当前非活跃状态，无法预览'
+    })
   })
 })
 

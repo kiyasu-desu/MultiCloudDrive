@@ -34,8 +34,10 @@ const pollError = ref('')
 const statusAnnouncement = ref('')
 const activePollingTaskId = ref<number | null>(null)
 const dedupMutationBusy = ref(false)
+const groupPanelRef = ref<InstanceType<typeof DedupGroupListPanel> | null>(null)
 
 let loadSeq = 0
+let sourcesLoadSeq = 0
 let pollSeq = 0
 let pollTimer: number | null = null
 let consecutivePollErrors = 0
@@ -51,7 +53,6 @@ const runningTask = computed<DedupTaskResponse | null>(
 )
 
 const hasRunningTask = computed(() => runningTask.value !== null || activePollingTaskId.value !== null)
-const scanStarting = computed(() => startingScan.value || dedupMutationBusy.value)
 
 function stopPolling() {
   pollSeq += 1
@@ -112,6 +113,7 @@ async function pollTaskOnce(taskId: number, seq: number) {
       statusAnnouncement.value = msg
       ElMessage.error(msg)
     }
+    void refreshSources()
     void refreshTasks(false)
   } catch (err) {
     if (isUnmounted || seq !== pollSeq) return
@@ -155,11 +157,24 @@ function syncSelectionAndPolling(preferRunning: boolean) {
   }
 }
 
+function reconcileSelectedScopeSource() {
+  if (selectedScopeSourceId.value == null) return
+  const matched = sources.value.find((item) => item.id === selectedScopeSourceId.value)
+  if (!matched || matched.healthStatus === 'DISABLED') {
+    selectedScopeSourceId.value = null
+  }
+}
+
 async function refreshSources() {
+  const seq = ++sourcesLoadSeq
   try {
-    sources.value = await listSources()
+    const result = await listSources()
+    if (isUnmounted || seq !== sourcesLoadSeq) return
+    sources.value = result
     sourcesLoadError.value = ''
+    reconcileSelectedScopeSource()
   } catch (err) {
+    if (isUnmounted || seq !== sourcesLoadSeq) return
     sourcesLoadError.value = err instanceof Error ? err.message : '请检查后端服务状态'
   }
 }
@@ -187,19 +202,25 @@ async function refreshTasks(preferRunning = true) {
 async function loadInitialData() {
   loadingTasks.value = true
   const seq = ++loadSeq
+  const srcSeq = ++sourcesLoadSeq
   const [sourceResult, taskResult] = await Promise.allSettled([
     listSources(),
     listDedupTasks(DEFAULT_DEDUP_TASK_LIST_LIMIT)
   ])
-  if (isUnmounted || seq !== loadSeq) return
+  if (isUnmounted) return
 
-  if (sourceResult.status === 'fulfilled') {
-    sources.value = sourceResult.value
-    sourcesLoadError.value = ''
-  } else {
-    sourcesLoadError.value =
-      sourceResult.reason instanceof Error ? sourceResult.reason.message : '请检查后端服务状态'
+  if (srcSeq === sourcesLoadSeq) {
+    if (sourceResult.status === 'fulfilled') {
+      sources.value = sourceResult.value
+      sourcesLoadError.value = ''
+      reconcileSelectedScopeSource()
+    } else {
+      sourcesLoadError.value =
+        sourceResult.reason instanceof Error ? sourceResult.reason.message : '请检查后端服务状态'
+    }
   }
+
+  if (seq !== loadSeq) return
 
   if (taskResult.status === 'fulfilled') {
     tasks.value = taskResult.value
@@ -213,27 +234,39 @@ async function loadInitialData() {
 }
 
 async function handleStartScan() {
-  if (hasRunningTask.value || startingScan.value || dedupMutationBusy.value) return
+  if (
+    hasRunningTask.value ||
+    startingScan.value ||
+    dedupMutationBusy.value ||
+    (loadingTasks.value && tasks.value.length === 0)
+  ) {
+    return
+  }
   startingScan.value = true
   pollError.value = ''
+  loadSeq += 1
+  loadingTasks.value = false
   try {
     const payload =
       selectedScopeSourceId.value != null ? {scopeSourceId: selectedScopeSourceId.value} : undefined
     const created = await triggerDedupScan(payload)
     if (isUnmounted) return
+    loadSeq += 1
+    loadingTasks.value = false
     upsertTask(created, true)
     selectedTaskId.value = created.id
     statusAnnouncement.value = `已启动查重任务 #${created.id}`
     if (created.status === 'RUNNING') {
       startPolling(created.id)
     } else {
+      void refreshSources()
       void refreshTasks(false)
     }
   } catch (err) {
     if (isUnmounted) return
     if (err instanceof ApiError && err.code === 409) {
       ElMessage.warning(err.message)
-      await refreshTasks(true)
+      await Promise.all([refreshSources(), refreshTasks(true)])
       return
     }
     ElMessage.error(err instanceof Error ? err.message : '发起查重扫描失败，请稍后重试')
@@ -250,9 +283,22 @@ function handleOpenRecycleTab(tab: RecycleSnapshotTab) {
   void router.push({path: '/recycle', query: {tab}})
 }
 
-function handleRefreshAll() {
-  void refreshSources()
-  void refreshTasks(false)
+async function handleRefreshAll() {
+  if (startingScan.value || dedupMutationBusy.value) return
+  const prevTaskId = selectedTask.value?.id ?? null
+  const prevStatus = selectedTask.value?.status ?? null
+  const sourcesPromise = refreshSources()
+  await refreshTasks(false)
+  await sourcesPromise
+  if (
+    !isUnmounted &&
+    !tasksLoadError.value &&
+    prevStatus === 'COMPLETED' &&
+    selectedTask.value?.status === 'COMPLETED' &&
+    selectedTask.value.id === prevTaskId
+  ) {
+    void groupPanelRef.value?.refresh()
+  }
 }
 
 function goToRecycleBin() {
@@ -286,6 +332,7 @@ onBeforeUnmount(() => {
           native-type="button"
           :icon="Refresh"
           :loading="loadingTasks"
+          :disabled="dedupMutationBusy || startingScan"
           @click="handleRefreshAll"
         >
           刷新数据
@@ -313,7 +360,8 @@ onBeforeUnmount(() => {
       :selected-scope-source-id="selectedScopeSourceId"
       :selected-task-id="selectedTask?.id ?? null"
       :has-running-task="hasRunningTask"
-      :starting-scan="scanStarting"
+      :starting-scan="startingScan"
+      :mutation-busy="dedupMutationBusy"
       :loading-tasks="loadingTasks"
       :sources-load-error="sourcesLoadError"
       :poll-error="pollError"
@@ -335,6 +383,7 @@ onBeforeUnmount(() => {
       </p>
       <DedupGroupListPanel
         v-else-if="selectedTask?.status === 'COMPLETED'"
+        ref="groupPanelRef"
         :task-id="selectedTask.id"
         :sources="sources"
         :scanning="hasRunningTask || startingScan"

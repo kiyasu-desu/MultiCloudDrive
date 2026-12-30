@@ -2,6 +2,7 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount} from '@vue/test-utils'
 import {defineComponent, h, nextTick} from 'vue'
+import {ApiError} from '@/api/http'
 import type {
   DedupCleanResponse,
   DedupGroupItemResponse,
@@ -71,6 +72,7 @@ const ElButtonStub = defineComponent({
         'button',
         {
           type: props.nativeType ?? 'button',
+          'data-loading': props.loading ? 'true' : 'false',
           disabled: props.disabled || props.loading,
           onClick: (event: MouseEvent) => {
             if (!props.disabled && !props.loading) emit('click', event)
@@ -78,6 +80,59 @@ const ElButtonStub = defineComponent({
         },
         slots.default?.()
       )
+  }
+})
+
+const ElSelectStub = defineComponent({
+  name: 'ElSelect',
+  props: {modelValue: [String, Number], disabled: Boolean, ariaLabel: String},
+  emits: ['update:modelValue'],
+  setup(props, {slots, emit}) {
+    return () =>
+      h(
+        'select',
+        {
+          value: props.modelValue,
+          disabled: props.disabled,
+          'aria-label': props.ariaLabel,
+          onChange: (event: Event) => {
+            const raw = (event.target as HTMLSelectElement).value
+            const num = Number(raw)
+            emit('update:modelValue', raw !== '' && Number.isFinite(num) ? num : raw)
+          }
+        },
+        slots.default?.()
+      )
+  }
+})
+
+const ElOptionStub = defineComponent({
+  name: 'ElOption',
+  props: {label: String, value: [String, Number], disabled: Boolean},
+  setup(props) {
+    return () => h('option', {value: props.value, disabled: props.disabled}, props.label)
+  }
+})
+
+const ElCheckboxStub = defineComponent({
+  name: 'ElCheckbox',
+  props: {modelValue: Boolean, disabled: Boolean, title: String, ariaLabel: String},
+  emits: ['update:modelValue', 'change'],
+  setup(props, {emit}) {
+    return () =>
+      h('label', {class: 'el-checkbox-stub', title: props.title}, [
+        h('input', {
+          type: 'checkbox',
+          checked: props.modelValue,
+          disabled: props.disabled,
+          'aria-label': props.ariaLabel,
+          onChange: (event: Event) => {
+            const checked = (event.target as HTMLInputElement).checked
+            emit('update:modelValue', checked)
+            emit('change', checked)
+          }
+        })
+      ])
   }
 })
 
@@ -136,6 +191,25 @@ const mountOptions = {
       ElSelect: true,
       ElOption: true,
       ElCheckbox: true,
+      ElEmpty: true,
+      ElPagination: true,
+      VfsPreviewDialog: true
+    }
+  }
+}
+
+const interactiveMountOptions = {
+  global: {
+    stubs: {
+      ElButton: ElButtonStub,
+      ElCard: ElCardStub,
+      ElDialog: ElDialogStub,
+      ElTag: ElTagStub,
+      ElAlert: ElAlertStub,
+      ElInput: true,
+      ElSelect: ElSelectStub,
+      ElOption: ElOptionStub,
+      ElCheckbox: ElCheckboxStub,
       ElEmpty: true,
       ElPagination: true,
       VfsPreviewDialog: true
@@ -584,6 +658,153 @@ describe('DedupGroupListPanel 安全清洗与互斥交互', () => {
     expect(dismissWrapper.find('.undo-banner').exists()).toBe(false)
     expect(apiMocks.rollbackSnapshotBatch).not.toHaveBeenCalled()
   })
+
+  it('always emits clean-busy-change false when unmounted mid-clean or mid-undo', async () => {
+    apiMocks.listDedupGroups.mockResolvedValue(makePage())
+    const cleanDeferred = createDeferred<DedupCleanResponse>()
+    apiMocks.cleanDedupItems.mockReturnValueOnce(cleanDeferred.promise)
+
+    const cleanBusySpy = vi.fn()
+    const cleanWrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: [], onCleanBusyChange: cleanBusySpy}
+    })
+    await flushPromises()
+    await cleanWrapper.find('button[aria-label="清理冗余簇 #102 的非推荐副本"]').trigger('click')
+    await findButton(cleanWrapper, '确认安全清理').trigger('click')
+    await nextTick()
+    expect(cleanBusySpy.mock.calls).toEqual([[true]])
+    cleanWrapper.unmount()
+    expect(cleanBusySpy.mock.calls).toEqual([[true], [false]])
+    cleanDeferred.resolve(makeCleanResponse())
+    await flushPromises()
+    expect(cleanBusySpy.mock.calls).toEqual([[true], [false]])
+
+    apiMocks.cleanDedupItems.mockResolvedValueOnce(makeCleanResponse())
+    const undoDeferred = createDeferred<SnapshotRollbackResponse>()
+    apiMocks.rollbackSnapshotBatch.mockReturnValueOnce(undoDeferred.promise)
+    const undoBusySpy = vi.fn()
+    const undoWrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: [], onCleanBusyChange: undoBusySpy}
+    })
+    await flushPromises()
+    await undoWrapper.find('button[aria-label="清理冗余簇 #102 的非推荐副本"]').trigger('click')
+    await findButton(undoWrapper, '确认安全清理').trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    undoBusySpy.mockClear()
+    await findButton(undoWrapper, '立即撤销').trigger('click')
+    await nextTick()
+    expect(undoBusySpy.mock.calls).toEqual([[true]])
+    undoWrapper.unmount()
+    expect(undoBusySpy.mock.calls).toEqual([[true], [false]])
+    undoDeferred.resolve(makeRollbackResponse())
+    await flushPromises()
+    expect(undoBusySpy.mock.calls).toEqual([[true], [false]])
+  })
+
+  it('keeps dialog open with inline 409 error, releases busy state, and allows retry/cancel', async () => {
+    apiMocks.listDedupGroups.mockResolvedValue(makePage())
+    apiMocks.cleanDedupItems.mockRejectedValueOnce(new ApiError(409, '每个冗余簇至少保留 1 份活跃副本'))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+    await wrapper.find('button[aria-label="清理冗余簇 #102 的非推荐副本"]').trigger('click')
+    await findButton(wrapper, '确认安全清理').trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.findComponent({name: 'DedupCleanConfirmDialog'})
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('每个冗余簇至少保留 1 份活跃副本')
+    expect(wrapper.emitted('clean-busy-change')).toEqual([[true], [false]])
+    expect(dialog.props('submitting')).toBe(false)
+    expect(findButton(wrapper, '确认安全清理').attributes('disabled')).toBeUndefined()
+
+    await findButton(wrapper, '取消').trigger('click')
+    await nextTick()
+    expect(wrapper.findComponent({name: 'DedupCleanConfirmDialog'}).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('warns when single-group cleanup truncates above 200 items', async () => {
+    const extraCopies = Array.from({length: 204}, (_, index) =>
+      makeItem({
+        itemId: index + 2,
+        fileName: `copy-${index + 2}.pdf`,
+        logicalPath: `/bak/copy-${index + 2}.pdf`
+      })
+    )
+    const hugeGroup = makeGroup({
+      id: 301,
+      fileCount: 205,
+      activeFileCount: 205,
+      reclaimableBytes: 204 * 4096,
+      remainingReclaimableBytes: 204 * 4096,
+      items: [makeItem({itemId: 1, recommended: true}), ...extraCopies]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({total: 1, items: [hugeGroup]}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    await wrapper.find('button[aria-label="清理冗余簇 #301 的非推荐副本"]').trigger('click')
+    expect(apiMocks.messageWarning).toHaveBeenCalledWith(
+      expect.stringContaining('剩余 4 项请分批清理')
+    )
+    const dialog = wrapper.findComponent({name: 'DedupCleanConfirmDialog'})
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.props('selectedCount')).toBe(200)
+    wrapper.unmount()
+  })
+
+  it('displays upper-bound estimate hint in selection bar and confirm dialog for partially selected shared-object groups', async () => {
+    const sharedGroup = makeGroup({
+      id: 401,
+      fileSize: 4096,
+      fileCount: 3,
+      activeFileCount: 3,
+      reclaimableBytes: 4096,
+      remainingReclaimableBytes: 4096,
+      items: [
+        makeItem({itemId: 1, groupId: 401, recommended: true, fileName: 's-a.pdf', logicalPath: '/s-a.pdf'}),
+        makeItem({itemId: 2, groupId: 401, fileName: 's-b.pdf', logicalPath: '/s-b.pdf'}),
+        makeItem({itemId: 3, groupId: 401, fileName: 's-c.pdf', logicalPath: '/s-c.pdf'})
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({total: 1, items: [sharedGroup]}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...interactiveMountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    await wrapper.find('tr[data-item-id="2"] input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.find('.selection-bar').text()).toContain('至多可释放')
+    expect(wrapper.find('.selection-bar').text()).toContain('含共享物理对象')
+
+    await findButton(wrapper, '安全清理选中项（1）').trigger('click')
+    const dialog = wrapper.findComponent({name: 'DedupCleanConfirmDialog'})
+    expect(dialog.props('isUpperBoundEstimate')).toBe(true)
+    expect(dialog.text()).toContain('至多可释放空间')
+    expect(dialog.text()).toContain('含共享物理对象')
+
+    await findButton(wrapper, '取消').trigger('click')
+    await wrapper.find('tr[data-item-id="3"] input[type="checkbox"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.find('.selection-bar').text()).toContain('预计可释放')
+    expect(wrapper.find('.selection-bar').text()).not.toContain('至多可释放')
+    wrapper.unmount()
+  })
 })
 
 describe('DedupCenterView 清洗与扫描互斥', () => {
@@ -659,6 +880,7 @@ describe('DedupCenterView 清洗与扫描互斥', () => {
     await findButton(wrapper, '立即撤销').trigger('click')
     expect(apiMocks.rollbackSnapshotBatch).toHaveBeenCalledWith(batchId)
     expect(findButton(wrapper, '开始精确查重').attributes('disabled')).toBeDefined()
+    expect(findButton(wrapper, '开始精确查重').attributes('data-loading')).toBe('false')
 
     undoDeferred.resolve(makeRollbackResponse({batchId}))
     await flushPromises()
@@ -666,6 +888,39 @@ describe('DedupCenterView 清洗与扫描互斥', () => {
     expect(apiMocks.messageSuccess).toHaveBeenCalledWith('已回滚查重清理操作（3 项）')
     expect(wrapper.find('.undo-banner').exists()).toBe(false)
     expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(3)
+    expect(findButton(wrapper, '开始精确查重').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('disables history task selector while undo is in flight and keeps scan button non-spinning', async () => {
+    const task11 = makeTask({id: 11, status: 'COMPLETED'})
+    const task9 = makeTask({id: 9, status: 'FAILED', errorMessage: '历史失败'})
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValue([task11, task9])
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({task: task11}))
+    apiMocks.cleanDedupItems.mockResolvedValue(makeCleanResponse())
+    const undoDeferred = createDeferred<SnapshotRollbackResponse>()
+    apiMocks.rollbackSnapshotBatch.mockReturnValueOnce(undoDeferred.promise)
+
+    const wrapper = mount(DedupCenterView, interactiveMountOptions)
+    await flushPromises()
+
+    await wrapper.find('button[aria-label="清理冗余簇 #102 的非推荐副本"]').trigger('click')
+    await findButton(wrapper, '确认安全清理').trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    await findButton(wrapper, '立即撤销').trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('select[aria-label="切换历史查重任务"]').attributes('disabled')).toBeDefined()
+    expect(findButton(wrapper, '开始精确查重').attributes('disabled')).toBeDefined()
+    expect(findButton(wrapper, '开始精确查重').attributes('data-loading')).toBe('false')
+
+    undoDeferred.resolve(makeRollbackResponse())
+    await flushPromises()
+    await flushPromises()
+    expect(wrapper.find('select[aria-label="切换历史查重任务"]').attributes('disabled')).toBeUndefined()
     expect(findButton(wrapper, '开始精确查重').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
