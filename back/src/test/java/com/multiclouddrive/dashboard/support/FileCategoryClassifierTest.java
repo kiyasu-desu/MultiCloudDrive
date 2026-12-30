@@ -68,5 +68,12 @@ class FileCategoryClassifierTest {
             .isEqualTo(FileCategory.IMAGE);
         assertThat(FileCategoryClassifier.classifyByMimeAndExtension("application/octet-stream", ""))
             .isEqualTo(FileCategory.OTHER);
+        assertThat(FileCategoryClassifier.classify("application/x-zip-compressed", "noext"))
+            .isEqualTo(FileCategory.ARCHIVE);
+        assertThat(FileCategoryClassifier.normalizeExtension(".PDF")).isEqualTo("pdf");
+        assertThat(FileCategoryClassifier.normalizeExtension(" . ")).isEmpty();
+        assertThat(FileCategoryClassifier.normalizeExtension(null)).isEmpty();
+        assertThat(FileCategoryClassifier.normalizeExtension("")).isEmpty();
+        assertThat(FileCategoryClassifier.normalizeExtension(" tar.gz ")).isEqualTo("tar.gz");
     }
 }

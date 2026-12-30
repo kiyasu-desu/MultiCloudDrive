@@ -56,6 +56,21 @@ class DashboardHealthTrendIntegrationTest {
     }
 
     /**
+     * 验证零存储源空库返回默认窗口元数据与空序列
+     *
+     * @throws Exception MockMvc 异常
+     */
+    @Test
+    void shouldReturnEmptySeriesWhenNoSourcesExist() throws Exception {
+        JsonNode data = fetchData("");
+        assertThat(data.path("window").asText()).isEqualTo("24h");
+        assertThat(data.path("limitPerSource").asInt()).isEqualTo(60);
+        assertThat(data.path("degradedLatencyThresholdMs").asInt()).isEqualTo(1500);
+        assertThat(data.path("series").isArray()).isTrue();
+        assertThat(data.path("series")).isEmpty();
+    }
+
+    /**
      * 验证 6h 窗口全源摘要、全窗口可用率与均值/峰值、无采样源空序列、采样点正序与脱敏
      *
      * @throws Exception MockMvc 异常
@@ -142,6 +157,12 @@ class DashboardHealthTrendIntegrationTest {
         assertThat(singleSeries).hasSize(1);
         assertThat(singleSeries.get(0).path("truncated").asBoolean()).isFalse();
         assertThat(singleSeries.get(0).path("points")).hasSize(5);
+        JsonNode exactLimitSeries = fetchData(
+            "?window=30d&storageSourceId=" + fixture.s1() + "&limitPerSource=5"
+        ).path("series").get(0);
+        assertThat(exactLimitSeries.path("totalSampleCount").asLong()).isEqualTo(5L);
+        assertThat(exactLimitSeries.path("truncated").asBoolean()).isFalse();
+        assertThat(exactLimitSeries.path("points")).hasSize(5);
         JsonNode globalLimited = fetchData("?window=30d&limitPerSource=1");
         JsonNode limitedSeries = globalLimited.path("series");
         assertThat(limitedSeries).hasSize(3);
@@ -184,6 +205,38 @@ class DashboardHealthTrendIntegrationTest {
             .andExpect(status().isBadRequest());
     }
 
+    /**
+     * 验证相同采样时间戳场景下按日志主键稳定升序输出，且限流时保留最新主键记录
+     *
+     * @throws Exception MockMvc 异常
+     */
+    @Test
+    void shouldOrderTiedTimestampsByIdAscendingAndPickLatestOnLimit() throws Exception {
+        long sourceId = createSource("tie", 70, "ONLINE");
+        Instant tiedAt = Instant.now().minus(10, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.MICROS);
+        insertLog(sourceId, "ONLINE", 111, 10L, tiedAt);
+        insertLog(sourceId, "DEGRADED", 222, 20L, tiedAt);
+        insertLog(sourceId, "OFFLINE", 333, 30L, tiedAt);
+        JsonNode allPoints = fetchData("?window=1h&storageSourceId=" + sourceId + "&limitPerSource=10")
+            .path("series").get(0);
+        assertThat(allPoints.path("truncated").asBoolean()).isFalse();
+        assertThat(allPoints.path("points")).hasSize(3);
+        assertPoint(allPoints.path("points").get(0), "ONLINE", 111, 10L);
+        assertPoint(allPoints.path("points").get(1), "DEGRADED", 222, 20L);
+        assertPoint(allPoints.path("points").get(2), "OFFLINE", 333, 30L);
+        JsonNode latestOne = fetchData("?window=1h&storageSourceId=" + sourceId + "&limitPerSource=1")
+            .path("series").get(0);
+        assertThat(latestOne.path("truncated").asBoolean()).isTrue();
+        assertThat(latestOne.path("points")).hasSize(1);
+        assertPoint(latestOne.path("points").get(0), "OFFLINE", 333, 30L);
+        JsonNode latestTwo = fetchData("?window=1h&storageSourceId=" + sourceId + "&limitPerSource=2")
+            .path("series").get(0);
+        assertThat(latestTwo.path("truncated").asBoolean()).isTrue();
+        assertThat(latestTwo.path("points")).hasSize(2);
+        assertPoint(latestTwo.path("points").get(0), "DEGRADED", 222, 20L);
+        assertPoint(latestTwo.path("points").get(1), "OFFLINE", 333, 30L);
+    }
+
     private Fixture buildFixture() {
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         long s1 = createSource("s1", 80, "ONLINE");
@@ -194,6 +247,8 @@ class DashboardHealthTrendIntegrationTest {
         insertLog(s1, "ONLINE", 200, 800L, now.minus(10, ChronoUnit.HOURS));
         insertLog(s1, "ONLINE", 300, 700L, now.minus(3, ChronoUnit.DAYS));
         insertLog(s1, "OFFLINE", 50, 600L, now.minus(20, ChronoUnit.DAYS));
+        insertLog(s1, "OFFLINE", 9999, 100L, now.minus(31, ChronoUnit.DAYS));
+        insertLog(s1, "OFFLINE", 8888, 200L, now.plus(5, ChronoUnit.MINUTES));
         insertLog(s2, "ONLINE", 100, 5000L, now.minus(20, ChronoUnit.MINUTES));
         insertLog(s2, "OFFLINE", 500, 4800L, now.minus(2, ChronoUnit.HOURS));
         insertLog(s2, "ONLINE", 150, 4700L, now.minus(5, ChronoUnit.DAYS));

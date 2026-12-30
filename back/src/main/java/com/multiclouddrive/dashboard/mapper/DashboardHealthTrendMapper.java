@@ -4,6 +4,7 @@ import com.multiclouddrive.storage.model.HealthStatus;
 import com.multiclouddrive.storage.model.StorageType;
 import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.NoArgsConstructor;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -46,7 +47,8 @@ public interface DashboardHealthTrendMapper {
     );
 
     /**
-     * 使用窗口函数单次批量查询各存储源窗口内最近 {@code limitPerSource} 条采样点并按时间正序返回
+     * 通过 {@code CROSS JOIN LATERAL} 命中 {@code idx_health_log_source_time} 索引，
+     * 单次批量查询各存储源窗口内最近 {@code limitPerSource} 条采样点并按时间正序返回
      *
      * @param from            窗口起始时间（含）
      * @param to              窗口结束时间（含）
@@ -55,16 +57,18 @@ public interface DashboardHealthTrendMapper {
      * @return 按存储源 ID、采样时间、日志主键升序排列的限流采样点列表
      */
     @Select("<script>"
-        + "WITH ranked_points AS ("
-        + "SELECT id, storage_source_id, probe_status, latency_ms, used_bytes, sampled_at, "
-        + "ROW_NUMBER() OVER (PARTITION BY storage_source_id ORDER BY sampled_at DESC, id DESC) AS rn "
-        + "FROM storage_health_log "
-        + "WHERE sampled_at &gt;= #{from} AND sampled_at &lt;= #{to} "
-        + "<if test='storageSourceId != null'>AND storage_source_id = #{storageSourceId} </if>"
-        + ") "
-        + "SELECT storage_source_id, probe_status, latency_ms, used_bytes, sampled_at "
-        + "FROM ranked_points WHERE rn &lt;= #{limitPerSource} "
-        + "ORDER BY storage_source_id ASC, sampled_at ASC, id ASC"
+        + "SELECT p.storage_source_id, p.probe_status, p.latency_ms, p.used_bytes, p.sampled_at "
+        + "FROM storage_source ss "
+        + "CROSS JOIN LATERAL ("
+        + "SELECT id, storage_source_id, probe_status, latency_ms, used_bytes, sampled_at "
+        + "FROM storage_health_log shl "
+        + "WHERE shl.storage_source_id = ss.id "
+        + "AND shl.sampled_at &gt;= #{from} AND shl.sampled_at &lt;= #{to} "
+        + "ORDER BY shl.sampled_at DESC, shl.id DESC "
+        + "LIMIT #{limitPerSource}"
+        + ") p "
+        + "<where><if test='storageSourceId != null'>ss.id = #{storageSourceId}</if></where> "
+        + "ORDER BY p.storage_source_id ASC, p.sampled_at ASC, p.id ASC"
         + "</script>")
     List<TrendPointRow> selectLimitedTrendPoints(
         @Param("from") Instant from,
@@ -75,6 +79,7 @@ public interface DashboardHealthTrendMapper {
 
     /** 存储源全窗口健康采样汇总投影（含脱敏基础信息） */
     @Data
+    @NoArgsConstructor
     @AllArgsConstructor
     class TrendSourceSummaryRow {
 
@@ -114,6 +119,7 @@ public interface DashboardHealthTrendMapper {
 
     /** 窗口内限流采样点投影 */
     @Data
+    @NoArgsConstructor
     @AllArgsConstructor
     class TrendPointRow {
 

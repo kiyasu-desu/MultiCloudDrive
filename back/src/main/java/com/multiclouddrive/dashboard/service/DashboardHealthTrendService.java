@@ -12,6 +12,7 @@ public interface DashboardHealthTrendService {
      * @param storageSourceId 可选限定的存储源 ID
      * @param limitPerSource  每个存储源最大最新采样点数（缺省 60，范围 1～200）
      * @return 健康状态与延迟趋势脱敏响应
+     * @throws com.multiclouddrive.common.exception.BusinessException 时间窗口、存储源 ID 或采样点数上限非法（400），或指定存储源不存在（404）时抛出
      */
     DashboardHealthTrendResponse getHealthTrend(String window, Long storageSourceId, Integer limitPerSource);
 }

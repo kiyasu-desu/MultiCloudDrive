@@ -100,15 +100,24 @@ class DashboardOverviewIntegrationTest {
         long o7 = createObject(s1, "o7", 500L);
         long o8 = createObject(s2, "o8", 500L);
         long o9 = createObject(s1, "o9", 300L);
+        long o10 = createObject(s1, "o10", 80L);
+        long o11 = createObject(s1, "o11", 110L);
+        long oShared = createObject(s2, "o-shared", 250L, 2);
         long d1 = createNode(0L, "DIR", "d1", null, "ACTIVE");
         long d2 = createNode(d1, "DIR", "d2", null, "ACTIVE");
         createNode(d1, "FILE", "f1", o1, "ACTIVE");
         createNode(d2, "FILE", "f2", o2, "ACTIVE");
         createNode(0L, "FILE", "f3", o3, "ACTIVE");
+        createNode(0L, "FILE", "shared-1", oShared, "ACTIVE");
+        createNode(d1, "FILE", "shared-2", oShared, "ACTIVE");
         createNode(999_999L, "FILE", "orphan-file", o6, "ACTIVE");
         createNode(999_999L, "DIR", "orphan-dir", null, "ACTIVE");
+        createNode(0L, "FILE", "purged-file", null, "PURGED");
         long recycledDir = createNode(0L, "DIR", "r1", null, "RECYCLED");
+        long recycledSubDir = createNode(recycledDir, "DIR", "r2", null, "RECYCLED");
         createNode(recycledDir, "FILE", "rf1", o4, "RECYCLED");
+        createNode(recycledSubDir, "FILE", "rf-nested", o10, "RECYCLED");
+        createNode(recycledDir, "FILE", "active-under-recycled", o11, "ACTIVE");
         long recycledFile = createNode(0L, "FILE", "rf2", o5, "RECYCLED");
         long df1 = createNode(0L, "FILE", "df1", o7, "ACTIVE");
         long df2 = createNode(0L, "FILE", "df2", o8, "ACTIVE");
@@ -123,11 +132,13 @@ class DashboardOverviewIntegrationTest {
         addGroupItem(g2, df3, true);
         addGroupItem(g2, recycledFile, false);
         createGroup(oldTask, "c".repeat(64), 999L, 2, 999L);
-        insertCleanSnapshot("batch-ok-1", df1, "COMMITTED");
-        insertCleanSnapshot("batch-ok-1", df2, "COMMITTED");
-        insertCleanSnapshot("batch-ok-2", df3, "COMMITTED");
-        insertCleanSnapshot("batch-rb", df1, "ROLLED_BACK");
-        insertCleanSnapshot("batch-rb", df2, "ROLLED_BACK");
+        insertSnapshot("batch-ok-1", "DEDUP_CLEAN", df1, "COMMITTED");
+        insertSnapshot("batch-ok-1", "DEDUP_CLEAN", df2, "COMMITTED");
+        insertSnapshot("batch-ok-2", "DEDUP_CLEAN", df3, "COMMITTED");
+        insertSnapshot("batch-rb", "DEDUP_CLEAN", df1, "ROLLED_BACK");
+        insertSnapshot("batch-rb", "DEDUP_CLEAN", df2, "ROLLED_BACK");
+        insertSnapshot("batch-soft-del", "SOFT_DELETE", df1, "COMMITTED");
+        insertSnapshot("batch-move", "MOVE", df2, "COMMITTED");
         String body = mockMvc.perform(get("/api/v1/dashboard/overview"))
             .andExpect(status().isOk())
             .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
@@ -146,8 +157,8 @@ class DashboardOverviewIntegrationTest {
         assertThat(first.path("lastProbedAt").isTextual()).isTrue();
         assertThat(first.path("totalBytes").asLong()).isEqualTo(1000L);
         assertThat(first.path("usedBytes").asLong()).isEqualTo(250L);
-        assertThat(first.path("managedFileCount").asLong()).isEqualTo(5L);
-        assertThat(first.path("managedFileBytes").asLong()).isEqualTo(1270L);
+        assertThat(first.path("managedFileCount").asLong()).isEqualTo(7L);
+        assertThat(first.path("managedFileBytes").asLong()).isEqualTo(1460L);
         assertThat(first.path("capacityKnown").asBoolean()).isTrue();
         assertThat(first.path("usagePercent").asDouble()).isEqualTo(25.0D);
         assertThat(first.path("overQuota").asBoolean()).isFalse();
@@ -155,7 +166,8 @@ class DashboardOverviewIntegrationTest {
         assertThat(second.path("capacityKnown").asBoolean()).isFalse();
         assertThat(second.path("usagePercent").isNull()).isTrue();
         assertThat(second.path("overQuota").asBoolean()).isFalse();
-        assertThat(second.path("managedFileBytes").asLong()).isEqualTo(850L);
+        assertThat(second.path("managedFileCount").asLong()).isEqualTo(4L);
+        assertThat(second.path("managedFileBytes").asLong()).isEqualTo(1100L);
         JsonNode third = sources.get(2);
         assertThat(third.path("usagePercent").asDouble()).isEqualTo(100.0D);
         assertThat(third.path("overQuota").asBoolean()).isTrue();
@@ -163,7 +175,7 @@ class DashboardOverviewIntegrationTest {
         assertThat(cap.path("knownCapacityTotalBytes").asLong()).isEqualTo(1200L);
         assertThat(cap.path("knownCapacityUsedBytes").asLong()).isEqualTo(550L);
         assertThat(cap.path("totalUsedBytes").asLong()).isEqualTo(950L);
-        assertThat(cap.path("totalManagedFileBytes").asLong()).isEqualTo(2170L);
+        assertThat(cap.path("totalManagedFileBytes").asLong()).isEqualTo(2610L);
         assertThat(cap.path("usagePercent").asDouble()).isEqualTo(45.8D);
         assertThat(cap.path("unknownCapacitySourceCount").asLong()).isEqualTo(3L);
         JsonNode health = data.path("healthCounts");
@@ -174,12 +186,12 @@ class DashboardOverviewIntegrationTest {
         assertThat(health.path("disabled").asLong()).isEqualTo(1L);
         assertThat(health.path("total").asLong()).isEqualTo(5L);
         JsonNode stats = data.path("storageStats");
-        assertThat(stats.path("activeFileCount").asLong()).isEqualTo(6L);
+        assertThat(stats.path("activeFileCount").asLong()).isEqualTo(8L);
         assertThat(stats.path("activeDirectoryCount").asLong()).isEqualTo(2L);
-        assertThat(stats.path("physicalObjectCount").asLong()).isEqualTo(9L);
+        assertThat(stats.path("physicalObjectCount").asLong()).isEqualTo(12L);
         assertThat(stats.path("recycledTopLevelCount").asLong()).isEqualTo(2L);
-        assertThat(stats.path("recycledFileCount").asLong()).isEqualTo(2L);
-        assertThat(stats.path("recycledBytes").asLong()).isEqualTo(450L);
+        assertThat(stats.path("recycledFileCount").asLong()).isEqualTo(3L);
+        assertThat(stats.path("recycledBytes").asLong()).isEqualTo(530L);
         JsonNode dedup = data.path("dedupSummary");
         assertThat(dedup.path("hasRunningTask").asBoolean()).isTrue();
         JsonNode latest = dedup.path("latestCompletedTask");
@@ -205,9 +217,13 @@ class DashboardOverviewIntegrationTest {
     }
 
     private long createObject(long sourceId, String suffix, long fileSize) {
+        return createObject(sourceId, suffix, fileSize, 1);
+    }
+
+    private long createObject(long sourceId, String suffix, long fileSize, int refCount) {
         return jdbcTemplate.queryForObject("INSERT INTO file_object(storage_source_id, object_key, file_size, "
-            + "mime_type, ref_count) VALUES (?, ?, ?, 'application/octet-stream', 1) RETURNING id",
-            Long.class, sourceId, PREFIX + "key-" + suffix, fileSize);
+            + "mime_type, ref_count) VALUES (?, ?, ?, 'application/octet-stream', ?) RETURNING id",
+            Long.class, sourceId, PREFIX + "key-" + suffix, fileSize, refCount);
     }
 
     private long createNode(long parentId, String type, String name, Long fileObjectId, String status) {
@@ -238,11 +254,11 @@ class DashboardOverviewIntegrationTest {
             + "VALUES (?, ?, ?, 'PENDING')", groupId, nodeId, recommended);
     }
 
-    private void insertCleanSnapshot(String batchSuffix, long nodeId, String status) {
+    private void insertSnapshot(String batchSuffix, String opType, long nodeId, String status) {
         jdbcTemplate.update("INSERT INTO operation_snapshot(batch_id, op_type, target_node_id, before_state, "
-            + "after_state, status, rolled_back_at) VALUES (?, 'DEDUP_CLEAN', ?, '{}'::jsonb, '{}'::jsonb, ?, "
+            + "after_state, status, rolled_back_at) VALUES (?, ?, ?, '{}'::jsonb, '{}'::jsonb, ?, "
             + "CASE WHEN ? = 'ROLLED_BACK' THEN NOW() ELSE NULL END)",
-            PREFIX + batchSuffix, nodeId, status, status);
+            PREFIX + batchSuffix, opType, nodeId, status, status);
     }
 
     private void cleanUpTestData() {
