@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
 import {flushPromises, mount} from '@vue/test-utils'
-import {defineComponent, h} from 'vue'
+import {defineComponent, h, nextTick} from 'vue'
 import type {
   DedupGroupItemResponse,
   DedupGroupPageResponse,
@@ -139,6 +139,28 @@ const ElEmptyStub = defineComponent({
   }
 })
 
+const ElCheckboxStub = defineComponent({
+  name: 'ElCheckbox',
+  props: {modelValue: Boolean, disabled: Boolean, title: String, ariaLabel: String},
+  emits: ['update:modelValue', 'change'],
+  setup(props, {emit}) {
+    return () =>
+      h('label', {class: 'el-checkbox-stub', title: props.title}, [
+        h('input', {
+          type: 'checkbox',
+          checked: props.modelValue,
+          disabled: props.disabled,
+          'aria-label': props.ariaLabel,
+          onChange: (event: Event) => {
+            const checked = (event.target as HTMLInputElement).checked
+            emit('update:modelValue', checked)
+            emit('change', checked)
+          }
+        })
+      ])
+  }
+})
+
 const ElPaginationStub = defineComponent({
   name: 'ElPagination',
   props: {
@@ -159,6 +181,25 @@ const ElPaginationStub = defineComponent({
   }
 })
 
+const VfsPreviewDialogStub = defineComponent({
+  name: 'VfsPreviewDialog',
+  props: {modelValue: Boolean, node: Object},
+  emits: ['update:modelValue'],
+  setup(props) {
+    return () =>
+      props.modelValue && props.node
+        ? h(
+            'div',
+            {
+              class: 'vfs-preview-dialog-stub',
+              'data-node-id': String((props.node as {id?: number}).id)
+            },
+            String((props.node as {logicalPath?: string}).logicalPath ?? '')
+          )
+        : null
+  }
+})
+
 const mountOptions = {
   global: {
     stubs: {
@@ -167,9 +208,11 @@ const mountOptions = {
       ElSelect: ElSelectStub,
       ElOption: ElOptionStub,
       ElTag: ElTagStub,
+      ElCheckbox: ElCheckboxStub,
       ElAlert: ElAlertStub,
       ElEmpty: ElEmptyStub,
-      ElPagination: ElPaginationStub
+      ElPagination: ElPaginationStub,
+      VfsPreviewDialog: VfsPreviewDialogStub
     }
   }
 }
@@ -522,5 +565,240 @@ describe('DedupGroupListPanel 列表与筛选', () => {
     await flushPromises()
     expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
     expect(errorWrapper.findAll('.group-card')).toHaveLength(1)
+  })
+})
+
+describe('DedupGroupListPanel 智能勾选、防全删守卫与在线预览', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.listDedupGroups.mockReset()
+  })
+
+  it('smart selects non-recommended active items on current page and emits selection summary', async () => {
+    const firstGroup = makeGroup({
+      id: 101,
+      fileCount: 3,
+      activeFileCount: 3,
+      reclaimableBytes: 8192,
+      remainingReclaimableBytes: 8192,
+      items: [
+        makeItem({itemId: 1, recommended: true, fileName: 'a.pdf', logicalPath: '/a.pdf'}),
+        makeItem({itemId: 2, fileName: 'a-copy1.pdf', logicalPath: '/bak/a-copy1.pdf'}),
+        makeItem({itemId: 3, fileName: 'a-copy2.pdf', logicalPath: '/bak/a-copy2.pdf'})
+      ]
+    })
+    const secondGroup = makeGroup({
+      id: 102,
+      fileCount: 2,
+      activeFileCount: 2,
+      reclaimableBytes: 4096,
+      remainingReclaimableBytes: 4096,
+      items: [
+        makeItem({itemId: 4, groupId: 102, recommended: true, fileName: 'b.pdf', logicalPath: '/b.pdf'}),
+        makeItem({itemId: 5, groupId: 102, fileName: 'b-copy.pdf', logicalPath: '/bak/b-copy.pdf'})
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(
+      makePage({total: 2, summary: {...makePage().summary, totalGroups: 2}, items: [firstGroup, secondGroup]})
+    )
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    await findButton(wrapper, '智能选中本页非推荐项').trigger('click')
+    await flushPromises()
+
+    const checkbox = (itemId: number) =>
+      wrapper.find(`tr[data-item-id="${itemId}"] input[type="checkbox"]`)
+    expect((checkbox(1).element as HTMLInputElement).checked).toBe(false)
+    expect((checkbox(2).element as HTMLInputElement).checked).toBe(true)
+    expect((checkbox(3).element as HTMLInputElement).checked).toBe(true)
+    expect((checkbox(4).element as HTMLInputElement).checked).toBe(false)
+    expect((checkbox(5).element as HTMLInputElement).checked).toBe(true)
+
+    const selectionBar = wrapper.find('.selection-bar')
+    expect(selectionBar.text()).toContain('已选 3 项')
+    expect(selectionBar.text()).toContain('涉及 2 个冗余簇')
+    expect(selectionBar.text()).toContain('12 KB')
+
+    const emitted = wrapper.emitted('selection-change')!
+    expect(emitted[emitted.length - 1][0]).toEqual(
+      expect.objectContaining({
+        itemIds: [2, 3, 5],
+        summary: expect.objectContaining({
+          selectedCount: 3,
+          affectedGroupCount: 2,
+          estimatedReclaimableBytes: 12288,
+          canSubmit: true
+        })
+      })
+    )
+
+    await findButton(wrapper, '取消勾选').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.selection-bar').exists()).toBe(false)
+    const afterClear = wrapper.emitted('selection-change')!
+    expect(afterClear[afterClear.length - 1][0]).toEqual(
+      expect.objectContaining({itemIds: [], summary: expect.objectContaining({selectedCount: 0})})
+    )
+
+    await findButton(wrapper, '智能选中本页非推荐项').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.selection-bar').exists()).toBe(true)
+    await wrapper.find('select[aria-label="按冗余簇状态筛选"]').setValue('PENDING')
+    await flushPromises()
+    expect(wrapper.find('.selection-bar').exists()).toBe(false)
+  })
+
+  it('locks the last unselected active copy per group and disables non-active rows', async () => {
+    const group = makeGroup({
+      fileCount: 3,
+      activeFileCount: 2,
+      items: [
+        makeItem({itemId: 1, recommended: true}),
+        makeItem({itemId: 2, fileName: 'copy.pdf', logicalPath: '/bak/copy.pdf'}),
+        makeItem({
+          itemId: 3,
+          fileName: 'old.pdf',
+          logicalPath: '/bak/old.pdf',
+          nodeStatus: 'RECYCLED',
+          actionStatus: 'CLEANED'
+        })
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({total: 1, items: [group]}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    const checkbox = (itemId: number) =>
+      wrapper.find(`tr[data-item-id="${itemId}"] input[type="checkbox"]`)
+    const recycledLabel = wrapper.find('tr[data-item-id="3"] .el-checkbox-stub')
+    expect(checkbox(3).attributes('disabled')).toBeDefined()
+    expect(recycledLabel.attributes('title')).toContain('回收站')
+    expect(checkbox(1).attributes('disabled')).toBeUndefined()
+    expect(checkbox(2).attributes('disabled')).toBeUndefined()
+
+    await checkbox(2).setValue(true)
+    await flushPromises()
+    expect((checkbox(2).element as HTMLInputElement).checked).toBe(true)
+    const lastCopyLabel = wrapper.find('tr[data-item-id="1"] .el-checkbox-stub')
+    expect(checkbox(1).attributes('disabled')).toBeDefined()
+    expect(lastCopyLabel.attributes('title')).toContain('至少保留 1 份活跃副本')
+    expect(checkbox(2).attributes('disabled')).toBeUndefined()
+
+    await checkbox(2).setValue(false)
+    await flushPromises()
+    expect(checkbox(1).attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.selection-bar').exists()).toBe(false)
+    wrapper.unmount()
+
+    const singleActiveGroup = makeGroup({
+      fileCount: 2,
+      activeFileCount: 1,
+      groupStatus: 'RESOLVED',
+      remainingReclaimableBytes: 0,
+      items: [
+        makeItem({itemId: 11}),
+        makeItem({itemId: 12, nodeStatus: 'PURGED', actionStatus: 'CLEANED'})
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(
+      makePage({total: 1, items: [singleActiveGroup]})
+    )
+    const resolvedWrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 12, sources: []}
+    })
+    await flushPromises()
+    const activeCheckbox = resolvedWrapper.find('tr[data-item-id="11"] input[type="checkbox"]')
+    expect(activeCheckbox.attributes('disabled')).toBeDefined()
+    expect(
+      resolvedWrapper.find('tr[data-item-id="11"] .el-checkbox-stub').attributes('title')
+    ).toContain('仅剩 1 份活跃副本')
+    expect(
+      resolvedWrapper.find('tr[data-item-id="12"] .el-checkbox-stub').attributes('title')
+    ).toContain('彻底销毁')
+  })
+
+  it('opens VfsPreviewDialog with mapped node for previewable active copy and disables blocked ones', async () => {
+    const group = makeGroup({
+      fileSize: 4096,
+      items: [
+        makeItem({itemId: 1, virtualNodeId: 501, fileSize: null, storageHealthStatus: 'ONLINE'}),
+        makeItem({
+          itemId: 2,
+          virtualNodeId: 502,
+          fileName: 'offline.pdf',
+          storageHealthStatus: 'OFFLINE'
+        }),
+        makeItem({
+          itemId: 3,
+          virtualNodeId: 503,
+          fileName: 'recycled.pdf',
+          nodeStatus: 'RECYCLED',
+          actionStatus: 'CLEANED'
+        }),
+        makeItem({
+          itemId: 4,
+          virtualNodeId: 504,
+          fileName: 'disabled.pdf',
+          storageHealthStatus: 'DISABLED'
+        })
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({total: 1, items: [group]}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    const previewButton = (itemId: number) =>
+      wrapper
+        .find(`tr[data-item-id="${itemId}"]`)
+        .findAll('button')
+        .find((button) => button.text().trim() === '预览')!
+
+    expect(previewButton(1).attributes('disabled')).toBeUndefined()
+    expect(previewButton(2).attributes('disabled')).toBeDefined()
+    expect(previewButton(2).attributes('title')).toContain('当前离线')
+    expect(previewButton(3).attributes('disabled')).toBeDefined()
+    expect(previewButton(3).attributes('title')).toContain('回收站')
+    expect(previewButton(4).attributes('disabled')).toBeDefined()
+    expect(previewButton(4).attributes('title')).toContain('已停用')
+
+    await previewButton(1).trigger('click')
+    await flushPromises()
+    const dialog = wrapper.findComponent({name: 'VfsPreviewDialog'})
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.props('modelValue')).toBe(true)
+    expect(dialog.props('node')).toEqual({
+      id: 501,
+      parentId: 10,
+      nodeType: 'FILE',
+      name: 'report.pdf',
+      logicalPath: '/docs/report.pdf',
+      fileSize: 4096,
+      mimeType: 'application/pdf',
+      storageSourceId: 1,
+      storageSourceName: '本地主盘',
+      storageSourceType: 'LOCAL',
+      storageHealthStatus: 'ONLINE',
+      createdAt: '2026-12-29T10:00:00Z',
+      updatedAt: '2026-12-30T09:00:00Z'
+    })
+    expect(wrapper.find('.vfs-preview-dialog-stub').text()).toContain('/docs/report.pdf')
+
+    dialog.vm.$emit('update:modelValue', false)
+    await nextTick()
+    expect(wrapper.find('.vfs-preview-dialog-stub').exists()).toBe(false)
   })
 })

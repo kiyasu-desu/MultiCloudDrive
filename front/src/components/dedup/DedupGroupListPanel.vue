@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import {computed, onBeforeUnmount, onMounted, ref, watch} from 'vue'
-import {Refresh, Search} from '@element-plus/icons-vue'
+import {ElMessage} from 'element-plus'
+import {Check, Refresh, Search, View} from '@element-plus/icons-vue'
 import {
   DEFAULT_DEDUP_GROUP_PAGE_SIZE,
+  MAX_DEDUP_CLEAN_BATCH_SIZE,
   listDedupGroups,
   type DedupGroupItemResponse,
   type DedupGroupPageResponse,
@@ -12,14 +14,25 @@ import {
 } from '@/api/dedup'
 import type {StorageSourceResponse} from '@/api/sources'
 import type {VirtualNodeStatus} from '@/api/snapshots'
+import type {VfsNodeResponse} from '@/api/vfs'
+import VfsPreviewDialog from '@/components/vfs/VfsPreviewDialog.vue'
 import {
   DEDUP_GROUP_SORT_OPTIONS,
   DEDUP_GROUP_STATUS_FILTER_OPTIONS,
   formatShortFingerprint,
   getDedupGroupStatusMeta,
   getDedupItemActionStatusMeta,
+  getDedupItemPreviewGuard,
+  getDedupItemSelectionGuard,
   getDedupMatchTypeMeta,
-  type DedupGroupSortOption
+  pruneDedupSelection,
+  selectRecommendedCleanItemIds,
+  summarizeDedupSelection,
+  toPreviewVfsNode,
+  type DedupGroupSortOption,
+  type DedupItemSelectionGuard,
+  type DedupPreviewGuard,
+  type DedupSelectionSummary
 } from '@/utils/dedup'
 import {NODE_STATUS_META, hasWatchedFilterChanged, type StatusBadgeMeta} from '@/utils/recycleSnapshot'
 import {
@@ -42,6 +55,10 @@ const props = withDefaults(
     sources: () => []
   }
 )
+
+const emit = defineEmits<{
+  'selection-change': [payload: {itemIds: number[]; summary: DedupSelectionSummary}]
+}>()
 
 const pageData = ref<DedupGroupPageResponse>({
   task: null,
@@ -66,6 +83,9 @@ const statusFilter = ref<DedupGroupStatusFilter>('ALL')
 const sortKey = ref<string>(DEFAULT_SORT_KEY)
 const page = ref(1)
 const pageSize = ref(DEFAULT_DEDUP_GROUP_PAGE_SIZE)
+const selectedItemIds = ref<number[]>([])
+const previewVisible = ref(false)
+const previewNode = ref<VfsNodeResponse | null>(null)
 
 let loadSeq = 0
 let searchDebounceTimer: number | null = null
@@ -84,6 +104,11 @@ const hasActiveFilters = computed(
 )
 
 const summary = computed(() => pageData.value.summary)
+const selectedSet = computed(() => new Set(selectedItemIds.value))
+const selectionSummary = computed(() =>
+  summarizeDedupSelection(selectedItemIds.value, pageData.value.items, MAX_DEDUP_CLEAN_BATCH_SIZE)
+)
+const canSmartSelect = computed(() => !loading.value && pageData.value.items.length > 0)
 
 function getNodeStatusMetaSafe(status: VirtualNodeStatus | string | null | undefined): StatusBadgeMeta {
   if (!status || !Object.prototype.hasOwnProperty.call(NODE_STATUS_META, status)) {
@@ -127,6 +152,7 @@ async function loadGroups() {
     pageData.value = response
     page.value = response.page
     pageSize.value = response.pageSize
+    resetSelectionAndPreview()
   } catch (err) {
     if (seq !== loadSeq || isUnmounted) return
     loadError.value = err instanceof Error ? err.message : '加载冗余簇列表失败，请检查后端服务状态'
@@ -209,6 +235,87 @@ function getItemActionStatusMeta(actionStatus: DedupGroupItemResponse['actionSta
   return getDedupItemActionStatusMeta(actionStatus)
 }
 
+function emitSelectionChange() {
+  emit('selection-change', {
+    itemIds: [...selectedItemIds.value],
+    summary: selectionSummary.value
+  })
+}
+
+function resetSelectionAndPreview() {
+  const hadSelection = selectedItemIds.value.length > 0
+  selectedItemIds.value = []
+  previewVisible.value = false
+  previewNode.value = null
+  if (hadSelection) {
+    emitSelectionChange()
+  }
+}
+
+function isItemSelected(itemId: number): boolean {
+  return selectedSet.value.has(itemId)
+}
+
+function getSelectionGuard(
+  group: DedupGroupResponse,
+  item: DedupGroupItemResponse
+): DedupItemSelectionGuard {
+  return getDedupItemSelectionGuard(group, item, selectedItemIds.value)
+}
+
+function handleToggleSelection(itemId: number, checked: boolean) {
+  const next = checked
+    ? [...selectedItemIds.value, itemId]
+    : selectedItemIds.value.filter((id) => id !== itemId)
+  selectedItemIds.value = pruneDedupSelection(next, pageData.value.items)
+  emitSelectionChange()
+}
+
+function handleSmartSelect() {
+  const result = selectRecommendedCleanItemIds(pageData.value.items, MAX_DEDUP_CLEAN_BATCH_SIZE)
+  const pruned = pruneDedupSelection(result.itemIds, pageData.value.items)
+  if (pruned.length === 0) {
+    ElMessage.info('当前页没有可智能选中的非推荐冗余副本')
+    return
+  }
+  selectedItemIds.value = pruned
+  emitSelectionChange()
+  if (result.truncatedByLimit) {
+    ElMessage.warning(
+      `单次批量清理最多支持 ${MAX_DEDUP_CLEAN_BATCH_SIZE} 项，已按上限选中，跳过 ${result.skippedByLimitCount} 项`
+    )
+  }
+}
+
+function handleClearSelection() {
+  if (selectedItemIds.value.length === 0) return
+  selectedItemIds.value = []
+  emitSelectionChange()
+}
+
+function getPreviewGuard(item: DedupGroupItemResponse): DedupPreviewGuard {
+  return getDedupItemPreviewGuard(item)
+}
+
+function handlePreviewItem(item: DedupGroupItemResponse, group: DedupGroupResponse) {
+  const guard = getDedupItemPreviewGuard(item)
+  if (!guard.previewable) {
+    if (guard.reason) {
+      ElMessage.warning(guard.reason)
+    }
+    return
+  }
+  previewNode.value = toPreviewVfsNode(item, group.fileSize)
+  previewVisible.value = true
+}
+
+function handlePreviewVisibleChange(nextVisible: boolean) {
+  previewVisible.value = nextVisible
+  if (!nextVisible) {
+    previewNode.value = null
+  }
+}
+
 watch(
   () => props.taskId,
   () => {
@@ -233,7 +340,8 @@ onBeforeUnmount(() => {
 })
 
 defineExpose({
-  refresh: loadGroups
+  refresh: loadGroups,
+  clearSelection: handleClearSelection
 })
 </script>
 
@@ -313,6 +421,17 @@ defineExpose({
         </el-button>
       </div>
       <div class="toolbar-actions">
+        <el-button
+          v-if="pageData.items.length > 0"
+          plain
+          type="primary"
+          native-type="button"
+          :icon="Check"
+          :disabled="!canSmartSelect"
+          @click="handleSmartSelect"
+        >
+          智能选中本页非推荐项
+        </el-button>
         <span class="total-hint" role="status" aria-live="polite">
           共 <strong>{{ pageData.total }}</strong> 个冗余簇
         </span>
@@ -323,6 +442,27 @@ defineExpose({
           @click="loadGroups"
         >
           刷新列表
+        </el-button>
+      </div>
+    </div>
+
+    <div
+      v-if="selectedItemIds.length > 0"
+      class="selection-bar"
+      role="status"
+      aria-live="polite"
+    >
+      <span class="selection-copy">
+        已选 <strong>{{ selectionSummary.selectedCount }}</strong> 项，涉及
+        <strong>{{ selectionSummary.affectedGroupCount }}</strong> 个冗余簇，预计可释放
+        <strong>{{ formatBytes(selectionSummary.estimatedReclaimableBytes) }}</strong>
+        <span v-if="selectionSummary.blockingReason" class="selection-warning">
+          · {{ selectionSummary.blockingReason }}
+        </span>
+      </span>
+      <div class="selection-actions">
+        <el-button size="small" native-type="button" @click="handleClearSelection">
+          取消勾选
         </el-button>
       </div>
     </div>
@@ -409,10 +549,12 @@ defineExpose({
               </caption>
               <thead>
                 <tr>
+                  <th scope="col">清理勾选</th>
                   <th scope="col">副本文件与逻辑路径</th>
                   <th scope="col">所属存储源与健康状态</th>
                   <th scope="col">节点状态</th>
                   <th scope="col">处置状态</th>
+                  <th scope="col">在线预览</th>
                 </tr>
               </thead>
               <tbody>
@@ -423,6 +565,15 @@ defineExpose({
                   :class="{'is-inactive': item.nodeStatus !== 'ACTIVE'}"
                   :data-item-id="item.itemId"
                 >
+                  <td>
+                    <el-checkbox
+                      :model-value="isItemSelected(item.itemId)"
+                      :disabled="getSelectionGuard(group, item).disabled"
+                      :title="getSelectionGuard(group, item).reason ?? undefined"
+                      :aria-label="`选择清理 ${item.fileName}`"
+                      @change="(checked: boolean) => handleToggleSelection(item.itemId, checked)"
+                    />
+                  </td>
                   <td>
                     <div class="member-title">
                       <span class="member-name">{{ item.fileName }}</span>
@@ -477,6 +628,20 @@ defineExpose({
                       {{ getItemActionStatusMeta(item.actionStatus).label }}
                     </el-tag>
                   </td>
+                  <td>
+                    <el-button
+                      link
+                      type="primary"
+                      native-type="button"
+                      :icon="View"
+                      :disabled="!getPreviewGuard(item).previewable"
+                      :title="getPreviewGuard(item).reason ?? undefined"
+                      :aria-label="`预览 ${item.fileName}`"
+                      @click="handlePreviewItem(item, group)"
+                    >
+                      预览
+                    </el-button>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -497,6 +662,13 @@ defineExpose({
         />
       </div>
     </template>
+
+    <VfsPreviewDialog
+      v-if="previewNode"
+      :model-value="previewVisible"
+      :node="previewNode"
+      @update:model-value="handlePreviewVisibleChange"
+    />
   </div>
 </template>
 
@@ -571,6 +743,39 @@ defineExpose({
 .total-hint {
   font-size: 0.82rem;
   color: var(--mcd-text-secondary);
+}
+
+.selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border: 1px solid #bfdbfe;
+  border-radius: 6px;
+  background-color: var(--mcd-accent-soft);
+  font-size: 0.84rem;
+  color: var(--mcd-text-primary);
+}
+
+.selection-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.selection-warning {
+  color: #b45309;
+  font-weight: 600;
+}
+
+.selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .panel-alert {
