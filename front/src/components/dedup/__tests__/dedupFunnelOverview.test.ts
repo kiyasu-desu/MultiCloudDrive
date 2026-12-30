@@ -12,6 +12,7 @@ const apiMocks = vi.hoisted(() => ({
   listDedupTasks: vi.fn(),
   getDedupTask: vi.fn(),
   listDedupGroups: vi.fn(),
+  cleanDedupItems: vi.fn(),
   listSources: vi.fn(),
   push: vi.fn(),
   messageSuccess: vi.fn(),
@@ -26,7 +27,8 @@ vi.mock('@/api/dedup', () => ({
   triggerDedupScan: apiMocks.triggerDedupScan,
   listDedupTasks: apiMocks.listDedupTasks,
   getDedupTask: apiMocks.getDedupTask,
-  listDedupGroups: apiMocks.listDedupGroups
+  listDedupGroups: apiMocks.listDedupGroups,
+  cleanDedupItems: apiMocks.cleanDedupItems
 }))
 vi.mock('@/api/sources', () => ({listSources: apiMocks.listSources}))
 vi.mock('vue-router', () => ({useRouter: () => ({push: apiMocks.push})}))
