@@ -28,6 +28,63 @@ public interface DedupTaskMapper extends BaseMapper<DedupTask> {
     int RECHECK_BATCH_CHUNK_SIZE = 1000;
 
     /**
+     * 跨源查重单任务触发与僵尸自愈共享的 PostgreSQL 事务级咨询锁键值
+     */
+    long DEDUP_SCAN_ADVISORY_LOCK_KEY = 638_401_001L;
+
+    /**
+     * 获取跨源查重事务级咨询锁（事务结束自动释放），用于串行化并发扫描触发与启动僵尸自愈
+     *
+     * @param lockKey 咨询锁键值
+     * @return 固定返回 {@code 1}（规避 PostgreSQL {@code void} 返回值映射差异）
+     */
+    @Select("SELECT 1 FROM (SELECT pg_advisory_xact_lock(#{lockKey})) AS lock_guard")
+    Integer acquireScanAdvisoryLock(@Param("lockKey") long lockKey);
+
+    /**
+     * 统计当前处于 {@code RUNNING} 状态的查重任务数量
+     *
+     * @return 运行中任务总数
+     */
+    @Select("SELECT COUNT(1) FROM dedup_task WHERE status = 'RUNNING'")
+    long countRunningTasks();
+
+    /**
+     * 将遗留处于 {@code RUNNING} 状态的僵尸查重任务原子收敛为 {@code FAILED}
+     *
+     * @param errorMessage  脱敏失败原因
+     * @param finishedAt    收尾时间
+     * @param excludeTaskId 可选需排除的本进程在途活跃任务 ID
+     * @return 受影响行数
+     */
+    @Update("<script>UPDATE dedup_task SET status = 'FAILED', "
+        + "error_message = #{errorMessage,jdbcType=VARCHAR}, finished_at = #{finishedAt} "
+        + "WHERE status = 'RUNNING' "
+        + "<if test='excludeTaskId != null'>AND id &lt;&gt; #{excludeTaskId}</if></script>")
+    int failStaleRunningTasks(
+        @Param("errorMessage") String errorMessage,
+        @Param("finishedAt") Instant finishedAt,
+        @Param("excludeTaskId") Long excludeTaskId
+    );
+
+    /**
+     * 将运行中查重任务原子收敛为 {@code FAILED} 终态并保留已有漏斗计数
+     *
+     * @param id           任务主键 ID
+     * @param errorMessage 脱敏失败原因
+     * @param finishedAt   任务结束时间
+     * @return 受影响行数
+     */
+    @Update("UPDATE dedup_task SET status = 'FAILED', "
+        + "error_message = #{errorMessage,jdbcType=VARCHAR}, finished_at = #{finishedAt} "
+        + "WHERE id = #{id} AND status = 'RUNNING'")
+    int markFailedPreservingMetrics(
+        @Param("id") Long id,
+        @Param("errorMessage") String errorMessage,
+        @Param("finishedAt") Instant finishedAt
+    );
+
+    /**
      * 按开始时间与主键倒序查询最近的查重任务列表
      *
      * @param limit 最大返回条数（非正数时按 {@code 0} 处理）
