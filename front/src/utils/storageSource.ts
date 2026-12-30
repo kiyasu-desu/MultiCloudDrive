@@ -127,6 +127,18 @@ export const HEALTH_STATUS_META: Record<HealthStatus, HealthStatusMeta> = {
   DISABLED: {label: '已停用', tagType: 'info', symbol: '—'}
 }
 
+const UNKNOWN_HEALTH_STATUS_META: HealthStatusMeta = {label: '未知', tagType: 'info', symbol: '?'}
+
+/**
+ * 安全获取存储源健康状态徽章元信息，缺失或未知枚举回退至「未知」
+ */
+export function getHealthStatusMeta(status: string | null | undefined): HealthStatusMeta {
+  if (!status || !Object.prototype.hasOwnProperty.call(HEALTH_STATUS_META, status)) {
+    return UNKNOWN_HEALTH_STATUS_META
+  }
+  return HEALTH_STATUS_META[status as HealthStatus]
+}
+
 export const CONFLICT_STRATEGY_OPTIONS: ConflictStrategyOption[] = [
   {
     value: 'AUTO_RENAME',

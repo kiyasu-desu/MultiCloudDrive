@@ -9,6 +9,7 @@ import {
   formatBytes,
   formatDateTime,
   formatLatency,
+  getHealthStatusMeta,
   quotaInputToBytes,
   sourceToFormState,
   summarizeSourceLocation,
@@ -340,5 +341,21 @@ describe('payload builders', () => {
     expect('username' in payload).toBe(false)
     expect('password' in payload).toBe(false)
     expect('bucket' in payload).toBe(false)
+  })
+})
+
+describe('getHealthStatusMeta safe lookup', () => {
+  it('returns exact metadata for known statuses and falls back safely for unknown or prototype keys', () => {
+    expect(getHealthStatusMeta('ONLINE')).toEqual({label: '在线', tagType: 'success', symbol: '●'})
+    expect(getHealthStatusMeta('DEGRADED').tagType).toBe('warning')
+    expect(getHealthStatusMeta('OFFLINE').tagType).toBe('danger')
+    expect(getHealthStatusMeta('UNVERIFIED').label).toBe('待探活')
+    expect(getHealthStatusMeta('DISABLED').label).toBe('已停用')
+
+    const fallback = {label: '未知', tagType: 'info', symbol: '?'}
+    expect(getHealthStatusMeta(null)).toEqual(fallback)
+    expect(getHealthStatusMeta(undefined)).toEqual(fallback)
+    expect(getHealthStatusMeta('MAINTENANCE')).toEqual(fallback)
+    expect(getHealthStatusMeta('toString')).toEqual(fallback)
   })
 })
