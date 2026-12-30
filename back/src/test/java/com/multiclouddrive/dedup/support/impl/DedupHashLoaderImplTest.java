@@ -227,7 +227,7 @@ class DedupHashLoaderImplTest {
             TrackingInputStream tailStream = new TrackingInputStream(Arrays.copyOfRange(data, size - 4096, size));
 
             when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, 0L, 4095L)).thenReturn(headStream);
-            when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, size - 4096L, size - 1L)).thenReturn(tailStream);
+            when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, size - 4096L, (long) size)).thenReturn(tailStream);
 
             TargetObject target = new TargetObject(FILE_OBJECT_ID + size, SOURCE_ID, SECRET_OBJECT_KEY, size, null, null);
             HashLoadOutcome outcome = loader.ensureQuickHash(target, context);
@@ -413,7 +413,7 @@ class DedupHashLoaderImplTest {
         TrackingInputStream fullHead = new TrackingInputStream(deterministicBytes(4096, 4L));
         TrackingInputStream shortTail = new TrackingInputStream(deterministicBytes(1024, 5L));
         when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, 0L, 4095L)).thenReturn(fullHead);
-        when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, 9000L - 4096L, 8999L)).thenReturn(shortTail);
+        when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, 9000L - 4096L, 9000L)).thenReturn(shortTail);
         assertThat(loader.ensureQuickHash(
             new TargetObject(4L, SOURCE_ID, SECRET_OBJECT_KEY, 9000L, null, null), context
         ).status()).isEqualTo(Status.SKIPPED_CONTENT_DRIFT);
@@ -422,11 +422,25 @@ class DedupHashLoaderImplTest {
 
         TrackingInputStream headOk = new TrackingInputStream(deterministicBytes(4096, 6L));
         when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, 0L, 4095L)).thenReturn(headOk);
-        when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, 9000L - 4096L, 8999L))
+        when(storageAdapter.openRangeStream(storageConfig, SECRET_OBJECT_KEY, 9000L - 4096L, 9000L))
             .thenThrow(StorageException.badRequest("out of range"));
         assertThat(loader.ensureQuickHash(
             new TargetObject(5L, SOURCE_ID, SECRET_OBJECT_KEY, 9000L, null, null), context
         ).status()).isEqualTo(Status.SKIPPED_CONTENT_DRIFT);
+
+        // 大文件 L2 尾部多读出 1 字节（4097B）检出远端扩容，绝不写入脏 quick_hash
+        TrackingInputStream headForExpand = new TrackingInputStream(deterministicBytes(4096, 9L));
+        TrackingInputStream expandedTail = new TrackingInputStream(deterministicBytes(4097, 10L));
+        doReturn(headForExpand).when(storageAdapter).openRangeStream(storageConfig, SECRET_OBJECT_KEY, 0L, 4095L);
+        doReturn(expandedTail).when(storageAdapter)
+            .openRangeStream(storageConfig, SECRET_OBJECT_KEY, 9000L - 4096L, 9000L);
+        assertThat(loader.ensureQuickHash(
+            new TargetObject(9L, SOURCE_ID, SECRET_OBJECT_KEY, 9000L, null, null), context
+        ).status()).isEqualTo(Status.SKIPPED_CONTENT_DRIFT);
+        assertThat(headForExpand.closed.get()).isTrue();
+        assertThat(expandedTail.closed.get()).isTrue();
+        assertThat(new TargetObject(9L, SOURCE_ID, SECRET_OBJECT_KEY, 9000L, null, null).toString())
+            .doesNotContain(SECRET_OBJECT_KEY);
 
         // 3. 大文件 L3 截断、扩容与同长内容篡改
         byte[] original = deterministicBytes(10000, 7L);

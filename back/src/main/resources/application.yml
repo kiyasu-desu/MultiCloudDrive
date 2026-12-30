@@ -67,7 +67,7 @@ mcd:
     scan:
       core-pool-size: 1
       max-pool-size: 1
-      queue-capacity: 0
+      queue-capacity: 1
       await-termination-seconds: 30
       source-failure-circuit-threshold: 2
       max-warning-entries: 20

@@ -59,6 +59,21 @@ public interface DedupHashLoader {
         String existingQuickHash,
         String existingSha256
     ) {
+
+        /**
+         * 覆写 {@code toString()} 屏蔽敏感 {@code objectKey}，防止误打印泄露物理路径
+         *
+         * @return 脱敏后的对象描述符字符串
+         */
+        @Override
+        public String toString() {
+            return "TargetObject{fileObjectId=" + fileObjectId
+                + ", storageSourceId=" + storageSourceId
+                + ", objectKey='******', fileSize=" + fileSize
+                + ", hasQuickHash=" + (existingQuickHash != null && !existingQuickHash.isBlank())
+                + ", hasSha256=" + (existingSha256 != null && !existingSha256.isBlank())
+                + "}";
+        }
     }
 
     /**
