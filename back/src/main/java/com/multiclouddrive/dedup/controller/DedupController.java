@@ -1,8 +1,11 @@
 package com.multiclouddrive.dedup.controller;
 
 import com.multiclouddrive.common.api.ApiResponse;
+import com.multiclouddrive.dedup.dto.DedupGroupPageResponse;
 import com.multiclouddrive.dedup.dto.DedupScanRequest;
 import com.multiclouddrive.dedup.dto.DedupTaskResponse;
+import com.multiclouddrive.dedup.service.DedupGroupQueryService;
+import com.multiclouddrive.dedup.service.DedupGroupQueryService.QueryParams;
 import com.multiclouddrive.dedup.service.DedupTaskService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -28,6 +31,11 @@ public class DedupController {
      * 查重异步任务调度与查询服务
      */
     private final DedupTaskService dedupTaskService;
+
+    /**
+     * 冗余簇分页筛选与实时状态聚合查询服务
+     */
+    private final DedupGroupQueryService dedupGroupQueryService;
 
     /**
      * 触发跨源或指定存储源的三级漏斗精确查重扫描任务
@@ -64,5 +72,34 @@ public class DedupController {
     @GetMapping("/tasks/{taskId}")
     public ApiResponse<DedupTaskResponse> getTask(@PathVariable Long taskId) {
         return ApiResponse.ok(dedupTaskService.getTask(taskId));
+    }
+
+    /**
+     * 分页筛选查询冗余簇列表及任务级实时汇总指标
+     *
+     * @param taskId          可选任务 ID（缺省自动取最新 {@code COMPLETED} 任务）
+     * @param keyword         可选文件名/路径/指纹关键词
+     * @param storageSourceId 可选限定包含该存储源副本的冗余簇
+     * @param status          可选状态筛选（{@code ALL} / {@code PENDING} / {@code RESOLVED}）
+     * @param sortBy          可选排序字段（{@code reclaimableBytes} / {@code fileSize} / {@code fileCount}）
+     * @param sortOrder       可选排序方向（{@code desc} / {@code asc}）
+     * @param page            可选页码（缺省 1）
+     * @param pageSize        可选每页条数（缺省 10，最大 50）
+     * @return 脱敏冗余簇分页响应
+     */
+    @GetMapping("/groups")
+    public ApiResponse<DedupGroupPageResponse> listGroups(
+        @RequestParam(required = false) Long taskId,
+        @RequestParam(required = false) String keyword,
+        @RequestParam(required = false) Long storageSourceId,
+        @RequestParam(required = false) String status,
+        @RequestParam(required = false) String sortBy,
+        @RequestParam(required = false) String sortOrder,
+        @RequestParam(required = false) Integer page,
+        @RequestParam(required = false) Integer pageSize
+    ) {
+        return ApiResponse.ok(dedupGroupQueryService.listGroups(
+            new QueryParams(taskId, keyword, storageSourceId, status, sortBy, sortOrder, page, pageSize)
+        ));
     }
 }
