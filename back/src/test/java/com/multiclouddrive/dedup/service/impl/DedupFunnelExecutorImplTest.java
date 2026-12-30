@@ -29,6 +29,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -40,6 +42,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -111,6 +114,9 @@ class DedupFunnelExecutorImplTest {
             group.setId(groupSeq.incrementAndGet());
             return 1;
         }).when(dedupGroupMapper).insert(any(DedupGroup.class));
+        lenient().when(dedupTaskMapper.markCompleted(
+            anyLong(), anyInt(), anyInt(), anyInt(), anyInt(), anyLong(), any(), any(Instant.class)
+        )).thenReturn(1);
     }
 
     /**
@@ -300,6 +306,72 @@ class DedupFunnelExecutorImplTest {
         verify(dedupTaskMapper, never()).markCompleted(
             anyLong(), anyInt(), anyInt(), anyInt(), anyInt(), anyLong(), any(), any()
         );
+    }
+
+    /**
+     * 验证并发执行或任务已被置 {@code FAILED}（{@code markCompleted} 返回 0）时中止写入，避免产生重复或孤儿冗余簇
+     */
+    @Test
+    void shouldAbortGroupPersistenceWhenTaskAlreadyCompletedOrFailed() {
+        DedupTask task = runningTask(null);
+        DedupScanCandidate a = candidate(1L, 11L, 1L, 1024L, "/a.bin", HealthStatus.ONLINE, 50);
+        DedupScanCandidate b = candidate(2L, 12L, 1L, 1024L, "/b.bin", HealthStatus.ONLINE, 50);
+
+        when(dedupTaskMapper.selectById(TASK_ID)).thenReturn(task);
+        when(dedupTaskMapper.selectScanCandidates(null)).thenReturn(List.of(a, b));
+        when(dedupHashLoader.ensureQuickHash(any(), any()))
+            .thenAnswer(inv -> HashLoadOutcome.loaded("q-same", null, 1L));
+        when(dedupHashLoader.ensureSha256(any(), any()))
+            .thenAnswer(inv -> HashLoadOutcome.loaded("q-same", "sha-same", 1L));
+        when(dedupTaskMapper.selectActiveCandidatesByNodeIdsForShare(any())).thenReturn(List.of(a, b));
+        when(dedupTaskMapper.markCompleted(
+            eq(TASK_ID), anyInt(), anyInt(), anyInt(), anyInt(), anyLong(), any(), any(Instant.class)
+        )).thenReturn(0);
+
+        assertThatThrownBy(() -> executor.executeTask(TASK_ID))
+            .isInstanceOf(BusinessException.class)
+            .extracting(ex -> ((BusinessException) ex).getErrorCode())
+            .isEqualTo(ErrorCode.CONFLICT);
+
+        verify(dedupGroupMapper, never()).insert(any(DedupGroup.class));
+        verify(dedupGroupItemMapper, never()).insertBatch(any());
+    }
+
+    /**
+     * 验证实时 {@code FOR SHARE} 复核查询在节点数超过单批上限时按 {@code id ASC} 去重分片执行并合并结果
+     */
+    @Test
+    void shouldChunkLiveRecheckQueryInAscendingOrderWhenNodeIdsExceedChunkSize() {
+        DedupTaskMapper mapper = mock(DedupTaskMapper.class);
+        when(mapper.selectActiveCandidatesByNodeIdsForShare(any())).thenCallRealMethod();
+        when(mapper.selectActiveCandidatesByNodeIdsForShareInternal(any())).thenAnswer(inv -> {
+            Collection<Long> chunk = inv.getArgument(0);
+            List<DedupScanCandidate> rows = new ArrayList<>(chunk.size());
+            for (Long id : chunk) {
+                rows.add(candidate(id, id, 1L, 1024L, "/f" + id + ".bin", HealthStatus.ONLINE, 50));
+            }
+            return rows;
+        });
+
+        List<Long> rawIds = new ArrayList<>(2505);
+        for (long i = 1; i <= 2501; i++) {
+            rawIds.add(i);
+        }
+        rawIds.add(1L);
+        rawIds.add(500L);
+        rawIds.add(null);
+        Collections.reverse(rawIds);
+
+        List<DedupScanCandidate> result = mapper.selectActiveCandidatesByNodeIdsForShare(rawIds);
+
+        assertThat(result).hasSize(2501);
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Collection<Long>> chunkCaptor = ArgumentCaptor.forClass(Collection.class);
+        verify(mapper, times(3)).selectActiveCandidatesByNodeIdsForShareInternal(chunkCaptor.capture());
+        List<Collection<Long>> chunks = chunkCaptor.getAllValues();
+        assertThat(chunks.get(0)).hasSize(1000).first().isEqualTo(1L);
+        assertThat(chunks.get(1)).hasSize(1000).first().isEqualTo(1001L);
+        assertThat(chunks.get(2)).hasSize(501).first().isEqualTo(2001L);
     }
 
     private DedupTask runningTask(Long scopeSourceId) {

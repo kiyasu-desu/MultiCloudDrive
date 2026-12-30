@@ -11,14 +11,21 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.TreeSet;
 
 /**
  * 查重扫描任务表 {@code dedup_task} Mapper 接口
  */
 @Mapper
 public interface DedupTaskMapper extends BaseMapper<DedupTask> {
+
+    /**
+     * 实时 {@code FOR SHARE} 复核单批最大节点 ID 数（远低于 PostgreSQL 65,535 绑定参数上限）
+     */
+    int RECHECK_BATCH_CHUNK_SIZE = 1000;
 
     /**
      * 按开始时间与主键倒序查询最近的查重任务列表
@@ -107,7 +114,28 @@ public interface DedupTaskMapper extends BaseMapper<DedupTask> {
         if (nodeIds == null || nodeIds.isEmpty()) {
             return List.of();
         }
-        return selectActiveCandidatesByNodeIdsForShareInternal(nodeIds);
+        TreeSet<Long> sortedUniqueIds = new TreeSet<>();
+        for (Long nodeId : nodeIds) {
+            if (nodeId != null) {
+                sortedUniqueIds.add(nodeId);
+            }
+        }
+        if (sortedUniqueIds.isEmpty()) {
+            return List.of();
+        }
+        if (sortedUniqueIds.size() <= RECHECK_BATCH_CHUNK_SIZE) {
+            return selectActiveCandidatesByNodeIdsForShareInternal(sortedUniqueIds);
+        }
+        List<Long> idList = new ArrayList<>(sortedUniqueIds);
+        List<DedupScanCandidate> combined = new ArrayList<>(idList.size());
+        for (int i = 0; i < idList.size(); i += RECHECK_BATCH_CHUNK_SIZE) {
+            int end = Math.min(idList.size(), i + RECHECK_BATCH_CHUNK_SIZE);
+            List<DedupScanCandidate> chunkRows = selectActiveCandidatesByNodeIdsForShareInternal(idList.subList(i, end));
+            if (chunkRows != null && !chunkRows.isEmpty()) {
+                combined.addAll(chunkRows);
+            }
+        }
+        return combined;
     }
 
     /**

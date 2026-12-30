@@ -64,6 +64,11 @@ public class DedupFunnelExecutorImpl implements DedupFunnelExecutor {
     private static final long ZERO_BYTES = 0L;
 
     /**
+     * 单行状态更新预期影响行数
+     */
+    private static final int SINGLE_AFFECTED_ROW = 1;
+
+    /**
      * 最终冗余簇确定性落库顺序：可释放空间倒序 -> 单文件大小倒序 -> 指纹升序
      */
     private static final Comparator<ResolvedGroup> GROUP_ORDER = Comparator
@@ -263,6 +268,14 @@ public class DedupFunnelExecutorImpl implements DedupFunnelExecutor {
             }
 
             verifiedGroups.sort(GROUP_ORDER);
+            // 先原子抢占 RUNNING -> COMPLETED 终态，确保并发重入或外部置 FAILED 时绝不提交重复/孤儿冗余簇
+            int updated = dedupTaskMapper.markCompleted(
+                taskId, scannedFiles, l1Candidates, l2Candidates,
+                verifiedGroups.size(), totalReclaimable, warningSummary, nowMicros()
+            );
+            if (updated != SINGLE_AFFECTED_ROW) {
+                throw new BusinessException(ErrorCode.CONFLICT, "查重任务状态已发生并发变更，放弃写入结果");
+            }
             List<DedupGroupItem> itemsToInsert = new ArrayList<>();
             for (ResolvedGroup resolved : verifiedGroups) {
                 DedupGroup group = new DedupGroup();
@@ -287,10 +300,6 @@ public class DedupFunnelExecutorImpl implements DedupFunnelExecutor {
             if (!itemsToInsert.isEmpty()) {
                 dedupGroupItemMapper.insertBatch(itemsToInsert);
             }
-            dedupTaskMapper.markCompleted(
-                taskId, scannedFiles, l1Candidates, l2Candidates,
-                verifiedGroups.size(), totalReclaimable, warningSummary, nowMicros()
-            );
             log.info("跨源三级漏斗查重任务完成: taskId={}, scanned={}, l1={}, l2={}, groups={}, reclaimable={}",
                 taskId, scannedFiles, l1Candidates, l2Candidates, verifiedGroups.size(), totalReclaimable);
             return null;
@@ -300,10 +309,13 @@ public class DedupFunnelExecutorImpl implements DedupFunnelExecutor {
     private DedupTask finishWithoutGroups(
         Long taskId, int scannedFiles, int l1Candidates, int l2Candidates, String warningSummary
     ) {
-        dedupTaskMapper.markCompleted(
+        int updated = dedupTaskMapper.markCompleted(
             taskId, scannedFiles, l1Candidates, l2Candidates,
             ZERO_COUNT, ZERO_BYTES, warningSummary, nowMicros()
         );
+        if (updated != SINGLE_AFFECTED_ROW) {
+            throw new BusinessException(ErrorCode.CONFLICT, "查重任务状态已发生并发变更，放弃收口");
+        }
         return dedupTaskMapper.selectById(taskId);
     }
 
