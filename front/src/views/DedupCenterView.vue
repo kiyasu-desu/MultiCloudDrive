@@ -32,6 +32,7 @@ const startingScan = ref(false)
 const pollError = ref('')
 const statusAnnouncement = ref('')
 const activePollingTaskId = ref<number | null>(null)
+const dedupMutationBusy = ref(false)
 
 let loadSeq = 0
 let pollSeq = 0
@@ -49,6 +50,7 @@ const runningTask = computed<DedupTaskResponse | null>(
 )
 
 const hasRunningTask = computed(() => runningTask.value !== null || activePollingTaskId.value !== null)
+const scanStarting = computed(() => startingScan.value || dedupMutationBusy.value)
 
 function stopPolling() {
   pollSeq += 1
@@ -210,7 +212,7 @@ async function loadInitialData() {
 }
 
 async function handleStartScan() {
-  if (hasRunningTask.value || startingScan.value) return
+  if (hasRunningTask.value || startingScan.value || dedupMutationBusy.value) return
   startingScan.value = true
   pollError.value = ''
   try {
@@ -237,6 +239,10 @@ async function handleStartScan() {
   } finally {
     startingScan.value = false
   }
+}
+
+function handleCleanBusyChange(busy: boolean) {
+  dedupMutationBusy.value = busy
 }
 
 function handleRefreshAll() {
@@ -302,7 +308,7 @@ onBeforeUnmount(() => {
       :selected-scope-source-id="selectedScopeSourceId"
       :selected-task-id="selectedTask?.id ?? null"
       :has-running-task="hasRunningTask"
-      :starting-scan="startingScan"
+      :starting-scan="scanStarting"
       :loading-tasks="loadingTasks"
       :sources-load-error="sourcesLoadError"
       :poll-error="pollError"
@@ -326,6 +332,8 @@ onBeforeUnmount(() => {
         v-else-if="selectedTask?.status === 'COMPLETED'"
         :task-id="selectedTask.id"
         :sources="sources"
+        :scanning="hasRunningTask || startingScan"
+        @clean-busy-change="handleCleanBusyChange"
       />
       <p v-else class="placeholder-copy">
         完成一次跨源查重扫描后，可在此对比冗余副本、在线预览并安全移入虚拟回收站。
