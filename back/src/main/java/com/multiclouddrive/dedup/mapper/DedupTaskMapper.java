@@ -3,11 +3,15 @@ package com.multiclouddrive.dedup.mapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.multiclouddrive.dedup.entity.DedupTask;
+import com.multiclouddrive.dedup.model.DedupScanCandidate;
 import com.multiclouddrive.dedup.model.DedupTaskStatus;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
 
+import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -60,4 +64,156 @@ public interface DedupTaskMapper extends BaseMapper<DedupTask> {
             .last("LIMIT 1"));
         return tasks.isEmpty() ? null : tasks.getFirst();
     }
+
+    /**
+     * 查询纳入查重扫描的活跃非空文件候选（自顶向下递归校验祖先链全部处于 {@code ACTIVE} 状态）
+     *
+     * @param scopeSourceId 可选限定的存储源 ID（为空表示全库跨源扫描）
+     * @return 按 {@code virtual_node.id ASC} 排列的候选文件列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE active_dirs AS ("
+        + "SELECT id, ARRAY[id] AS visited, 0 AS depth FROM virtual_node "
+        + "WHERE parent_id = 0 AND node_type = 'DIR' AND status = 'ACTIVE' "
+        + "UNION ALL "
+        + "SELECT c.id, p.visited || c.id, p.depth + 1 FROM virtual_node c "
+        + "INNER JOIN active_dirs p ON c.parent_id = p.id "
+        + "WHERE c.node_type = 'DIR' AND c.status = 'ACTIVE' "
+        + "AND p.depth &lt; 1024 AND NOT (c.id = ANY(p.visited))"
+        + ") "
+        + "SELECT vn.id AS virtual_node_id, vn.logical_path, vn.created_at, "
+        + "fo.id AS file_object_id, fo.storage_source_id, fo.object_key, "
+        + "fo.file_size, fo.quick_hash, fo.sha256, "
+        + "ss.health_status AS storage_health_status, "
+        + "ss.priority_weight AS storage_priority_weight "
+        + "FROM virtual_node vn "
+        + "INNER JOIN file_object fo ON vn.file_object_id = fo.id "
+        + "INNER JOIN storage_source ss ON fo.storage_source_id = ss.id "
+        + "WHERE vn.node_type = 'FILE' AND vn.status = 'ACTIVE' "
+        + "AND (vn.parent_id = 0 OR vn.parent_id IN (SELECT id FROM active_dirs)) "
+        + "AND fo.file_size &gt; 0 "
+        + "<if test='scopeSourceId != null'>AND fo.storage_source_id = #{scopeSourceId} </if>"
+        + "ORDER BY vn.id ASC"
+        + "</script>")
+    List<DedupScanCandidate> selectScanCandidates(@Param("scopeSourceId") Long scopeSourceId);
+
+    /**
+     * 在短事务内按 {@code FOR SHARE OF vn} 复核候选虚拟节点仍处于活跃链路
+     *
+     * @param nodeIds 待复核的虚拟节点 ID 集合
+     * @return 仍处于活跃状态且祖先链完整的候选列表；集合为空时返回空列表
+     */
+    default List<DedupScanCandidate> selectActiveCandidatesByNodeIdsForShare(Collection<Long> nodeIds) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            return List.of();
+        }
+        return selectActiveCandidatesByNodeIdsForShareInternal(nodeIds);
+    }
+
+    /**
+     * 内部 SQL 方法：锁定候选 {@code virtual_node} 行并实时联表查询当前状态
+     *
+     * @param nodeIds 非空虚拟节点 ID 集合
+     * @return 按主键升序排列的实时活跃候选列表
+     */
+    @Select("<script>"
+        + "WITH RECURSIVE active_dirs AS ("
+        + "SELECT id, ARRAY[id] AS visited, 0 AS depth FROM virtual_node "
+        + "WHERE parent_id = 0 AND node_type = 'DIR' AND status = 'ACTIVE' "
+        + "UNION ALL "
+        + "SELECT c.id, p.visited || c.id, p.depth + 1 FROM virtual_node c "
+        + "INNER JOIN active_dirs p ON c.parent_id = p.id "
+        + "WHERE c.node_type = 'DIR' AND c.status = 'ACTIVE' "
+        + "AND p.depth &lt; 1024 AND NOT (c.id = ANY(p.visited))"
+        + ") "
+        + "SELECT vn.id AS virtual_node_id, vn.logical_path, vn.created_at, "
+        + "fo.id AS file_object_id, fo.storage_source_id, fo.object_key, "
+        + "fo.file_size, fo.quick_hash, fo.sha256, "
+        + "ss.health_status AS storage_health_status, "
+        + "ss.priority_weight AS storage_priority_weight "
+        + "FROM virtual_node vn "
+        + "INNER JOIN file_object fo ON vn.file_object_id = fo.id "
+        + "INNER JOIN storage_source ss ON fo.storage_source_id = ss.id "
+        + "WHERE vn.node_type = 'FILE' AND vn.status = 'ACTIVE' "
+        + "AND (vn.parent_id = 0 OR vn.parent_id IN (SELECT id FROM active_dirs)) "
+        + "AND fo.file_size &gt; 0 "
+        + "AND vn.id IN "
+        + "<foreach collection='nodeIds' item='nodeId' open='(' separator=',' close=')'>#{nodeId}</foreach> "
+        + "ORDER BY vn.id ASC FOR SHARE OF vn"
+        + "</script>")
+    List<DedupScanCandidate> selectActiveCandidatesByNodeIdsForShareInternal(@Param("nodeIds") Collection<Long> nodeIds);
+
+    /**
+     * 更新运行中查重任务的漏斗阶段计数指标
+     *
+     * @param id           任务主键 ID
+     * @param scannedFiles 扫描活跃文件总数
+     * @param l1Candidates L1 大小初筛候选数
+     * @param l2Candidates L2 快哈希筛选候选数
+     * @return 受影响行数
+     */
+    @Update("UPDATE dedup_task "
+        + "SET scanned_files = #{scannedFiles}, l1_candidates = #{l1Candidates}, l2_candidates = #{l2Candidates} "
+        + "WHERE id = #{id} AND status = 'RUNNING'")
+    int updateFunnelMetrics(
+        @Param("id") Long id,
+        @Param("scannedFiles") int scannedFiles,
+        @Param("l1Candidates") int l1Candidates,
+        @Param("l2Candidates") int l2Candidates
+    );
+
+    /**
+     * 将运行中查重任务原子收敛为 {@code COMPLETED} 终态并回写汇总指标
+     *
+     * @param id               任务主键 ID
+     * @param scannedFiles     扫描活跃文件总数
+     * @param l1Candidates     L1 候选数
+     * @param l2Candidates     L2 候选数
+     * @param duplicateGroups  命中冗余簇总数
+     * @param reclaimableBytes 按物理对象去重核算的可释放字节数
+     * @param errorMessage     可选脱敏部分跳过告警摘要
+     * @param finishedAt       任务完成时间
+     * @return 受影响行数
+     */
+    @Update("UPDATE dedup_task "
+        + "SET status = 'COMPLETED', scanned_files = #{scannedFiles}, l1_candidates = #{l1Candidates}, "
+        + "l2_candidates = #{l2Candidates}, duplicate_groups = #{duplicateGroups}, "
+        + "reclaimable_bytes = #{reclaimableBytes}, "
+        + "error_message = #{errorMessage,jdbcType=VARCHAR}, finished_at = #{finishedAt} "
+        + "WHERE id = #{id} AND status = 'RUNNING'")
+    int markCompleted(
+        @Param("id") Long id,
+        @Param("scannedFiles") int scannedFiles,
+        @Param("l1Candidates") int l1Candidates,
+        @Param("l2Candidates") int l2Candidates,
+        @Param("duplicateGroups") int duplicateGroups,
+        @Param("reclaimableBytes") long reclaimableBytes,
+        @Param("errorMessage") String errorMessage,
+        @Param("finishedAt") Instant finishedAt
+    );
+
+    /**
+     * 将运行中查重任务原子收敛为 {@code FAILED} 终态并记录脱敏失败原因
+     *
+     * @param id           任务主键 ID
+     * @param scannedFiles 扫描活跃文件总数
+     * @param l1Candidates L1 候选数
+     * @param l2Candidates L2 候选数
+     * @param errorMessage 脱敏失败原因
+     * @param finishedAt   任务结束时间
+     * @return 受影响行数
+     */
+    @Update("UPDATE dedup_task "
+        + "SET status = 'FAILED', scanned_files = #{scannedFiles}, l1_candidates = #{l1Candidates}, "
+        + "l2_candidates = #{l2Candidates}, "
+        + "error_message = #{errorMessage,jdbcType=VARCHAR}, finished_at = #{finishedAt} "
+        + "WHERE id = #{id} AND status = 'RUNNING'")
+    int markFailed(
+        @Param("id") Long id,
+        @Param("scannedFiles") int scannedFiles,
+        @Param("l1Candidates") int l1Candidates,
+        @Param("l2Candidates") int l2Candidates,
+        @Param("errorMessage") String errorMessage,
+        @Param("finishedAt") Instant finishedAt
+    );
 }
