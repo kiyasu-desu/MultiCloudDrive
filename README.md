@@ -2,7 +2,7 @@
 
 基于虚拟文件系统的异构云存储聚合平台。
 
-平台采用前后端分离单体架构，将本地磁盘、S3/MinIO 对象存储与 WebDAV/OpenList 桥接节点抽象为统一逻辑虚拟目录树（VFS）。目前已完成异构存储源管理、VFS 统一文件工作台（含智能写入路由上传与 HTTP `Range` 在线流式预览）、虚拟回收站与操作快照全五类操作一键回滚闭环；跨源三级漏斗精确查重与多云全景监控看板将于后续阶段推进。
+平台采用前后端分离单体架构，将本地磁盘、S3/MinIO 对象存储与 WebDAV/OpenList 桥接节点抽象为统一逻辑虚拟目录树（VFS）。目前已完成异构存储源管理、VFS 统一文件工作台（含智能写入路由上传与 HTTP `Range` 在线流式预览）、虚拟回收站与操作快照全五类操作一键回滚、跨源三级漏斗精确查重清洗及多云全景监控看板等核心功能闭环。
 
 ## 功能进展一览
 
@@ -14,13 +14,13 @@
 | VFS 统一文件工作台 | `vfs/` · `/vfs` | 已实现 | 目录浏览与面包屑、新建/重命名/批量移动防成环、智能路由上传、流式下载与 `Range` 在线预览 |
 | 虚拟回收站 | `recycle/` · `/recycle?tab=recycle` | 已实现 | 批量软删除与历史子项隔离、列表筛选排序、默认/指定目录还原、三阶段引用计数安全销毁与清空 |
 | 操作快照与回滚 | `snapshot/` · `/recycle?tab=snapshots` | 已实现 | 批次分页筛选、三态对照抽屉、可回滚预判与全 5 类操作（`MOVE` / `RENAME` / `SOFT_DELETE` / `RESTORE` / `DEDUP_CLEAN`）一键回滚 |
-| 跨源精确查重 | `dedup/` · `/dedup` | 待实现 | 规划基于大小 → 首尾 4KB 快哈希 → 全量 SHA-256 的三级漏斗精确查重与清洗 |
-| 多云监控看板 | `dashboard/` · `/dashboard` | 待实现 | 规划基于 ECharts 展示容量水位、健康状态、文件分布与空间释放统计 |
+| 跨源精确查重 | `dedup/` · `/dedup` | 已实现 | 基于文件大小 → 首尾 4KB 快哈希 → 全量 SHA-256 的三级漏斗异步精确查重、冗余簇分页筛选、防整组全删安全清洗与 `DEDUP_CLEAN` 快照联动 |
+| 多云全景监控看板 | `dashboard/` · `/dashboard` | 已实现 | 只读聚合总览 KPI、多源容量水位柱状图、7 大语义文件类型分布环形图、时间窗口健康与延迟趋势折线图（基于 ECharts 6 按需引入） |
 
 ## 技术栈
 
 - **后端**：Java 21 LTS、Spring Boot 3.5.9、MyBatis-Plus 3.5.19、PostgreSQL 16、Flyway、MinIO Java SDK 8.5.17、Sardine WebDAV 5.13、Maven
-- **前端**：Vue 3、Vite 8、TypeScript 5、Element Plus、Vue Router、Pinia、Axios、ECharts
+- **前端**：Vue 3、Vite 8、TypeScript 5、Element Plus、Vue Router、Pinia、Axios、ECharts 6
 - **测试工具链**：JUnit 5 / Spring Boot Test / Mockito（后端）；Vitest 5、`@vue/test-utils`、`happy-dom`（前端）
 - **本地容器**：Docker Compose（PostgreSQL 16 默认启用；MinIO 与 OpenList 按 `test-storage` profile 按需启用）
 
@@ -32,15 +32,15 @@ MultiCloudDrive/
 │   └── src/main/
 │       ├── java/com/multiclouddrive/
 │       │   ├── common/               # 统一响应、全局异常、健康探活接口
-│       │   ├── config/               # MyBatis-Plus、CORS、流式异步线程池、加密属性配置
+│       │   ├── config/               # MyBatis-Plus、CORS、定时健康巡检、异步线程池与加密属性配置
 │       │   ├── security/             # 凭证 AES-256-GCM 加解密模块
 │       │   ├── storage/              # 异构存储适配器抽象与 Local / S3 / WebDAV 实现
 │       │   ├── source/               # 存储源管理、健康探活与存量扫描
 │       │   ├── vfs/                  # 逻辑虚拟目录树、智能写入路由、双哈希与流式传输
 │       │   ├── recycle/              # 虚拟回收站软删除、还原与三阶段物理销毁
 │       │   ├── snapshot/             # 操作快照落库、三态对照查询与一键回滚
-│       │   ├── dedup/                # 三级漏斗精确查重与清洗（待实现）
-│       │   └── dashboard/            # 多云监控统计看板（待实现）
+│       │   ├── dedup/                # 三级漏斗精确查重、冗余簇聚合查询与防全删安全清洗
+│       │   └── dashboard/            # 多云全景监控看板只读聚合（总览、文件类型分布与健康趋势）
 │       └── resources/
 │           ├── application.yml
 │           ├── application-local.yml.example
@@ -51,9 +51,11 @@ MultiCloudDrive/
 │       ├── components/
 │       │   ├── sources/              # 存储源表单抽屉与存量扫描弹窗
 │       │   ├── vfs/                  # 移动目录树、上传队列与多类型在线预览弹窗
-│       │   └── recycle/              # 回收站面板、指定目录还原弹窗、快照列表与详情对照抽屉
+│       │   ├── recycle/              # 回收站面板、指定目录还原弹窗、快照列表与详情对照抽屉
+│       │   ├── dedup/                # 三级漏斗总览、冗余簇管理面板与安全清洗确认弹窗
+│       │   └── dashboard/            # ECharts 容器、KPI 概览卡、容量水位、文件类型分布与健康趋势面板
 │       ├── router/                   # Vue Router 路由配置
-│       ├── utils/                    # 校验、格式化与状态判定工具
+│       ├── utils/                    # 校验、格式化、状态判定与 ECharts 按需注册/图表构建工具
 │       └── views/                    # 各功能页面主视图
 ├── .github/
 │   ├── scripts/                      # PR 标题/正文规范校验与安全脱敏扫描脚本
@@ -75,6 +77,8 @@ MultiCloudDrive/
 | VFS 虚拟文件系统 | `/api/v1/vfs` | `GET /children`、`GET /directories`、`GET /nodes/{nodeId}`、`POST /mkdir`、`PATCH /rename`、`PATCH /move`、`POST /upload`、`GET /download/{nodeId}`、`GET /preview/{nodeId}` |
 | 虚拟回收站 | `/api/v1/recycle` | `GET /`、`POST /soft-delete`、`POST /restore`、`POST /purge`、`POST /empty` |
 | 操作快照与回滚 | `/api/v1/snapshots` | `GET /`、`GET /{batchId}`、`POST /{batchId}/rollback` |
+| 跨源精确查重 | `/api/v1/dedup` | `POST /scan`、`GET /tasks`、`GET /tasks/{taskId}`、`GET /groups`、`POST /clean` |
+| 多云全景监控看板 | `/api/v1/dashboard` | `GET /overview`、`GET /type-distribution`、`GET /health-trend` |
 
 ## 快速启动
 
