@@ -104,4 +104,57 @@ public interface FileObjectMapper extends BaseMapper<FileObject> {
     @Delete("DELETE FROM file_object WHERE id = #{id} AND ref_count = 0 "
         + "AND NOT EXISTS (SELECT 1 FROM virtual_node WHERE file_object_id = #{id})")
     int deleteIfZeroRefCount(@Param("id") Long id);
+
+    /**
+     * 仅在 {@code quick_hash} 为空时回写 L2 快速预哈希
+     *
+     * @param id        物理文件对象主键 ID
+     * @param quickHash 64 位小写十六进制快速预哈希
+     * @param updatedAt 更新时间
+     * @return 受影响行数（已有值或对象不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE file_object SET quick_hash = #{quickHash}, updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND quick_hash IS NULL")
+    int updateQuickHashIfAbsent(
+        @Param("id") Long id,
+        @Param("quickHash") String quickHash,
+        @Param("updatedAt") Instant updatedAt
+    );
+
+    /**
+     * 仅在 {@code quick_hash} 或 {@code sha256} 任一为空时原子回填缺失哈希（不覆盖已有非空值）
+     *
+     * @param id        物理文件对象主键 ID
+     * @param quickHash 64 位小写十六进制快速预哈希
+     * @param sha256    64 位小写十六进制全量 SHA-256 哈希
+     * @param updatedAt 更新时间
+     * @return 受影响行数（双哈希均已存在或对象不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE file_object "
+        + "SET quick_hash = COALESCE(quick_hash, #{quickHash}), "
+        + "sha256 = COALESCE(sha256, #{sha256}), "
+        + "updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND (quick_hash IS NULL OR sha256 IS NULL)")
+    int updateDualHashIfAbsent(
+        @Param("id") Long id,
+        @Param("quickHash") String quickHash,
+        @Param("sha256") String sha256,
+        @Param("updatedAt") Instant updatedAt
+    );
+
+    /**
+     * 仅在 {@code sha256} 为空时回写 L3 全量 SHA-256 哈希
+     *
+     * @param id        物理文件对象主键 ID
+     * @param sha256    64 位小写十六进制全量 SHA-256 哈希
+     * @param updatedAt 更新时间
+     * @return 受影响行数（已有值或对象不存在时返回 {@code 0}）
+     */
+    @Update("UPDATE file_object SET sha256 = #{sha256}, updated_at = #{updatedAt} "
+        + "WHERE id = #{id} AND sha256 IS NULL")
+    int updateSha256IfAbsent(
+        @Param("id") Long id,
+        @Param("sha256") String sha256,
+        @Param("updatedAt") Instant updatedAt
+    );
 }
