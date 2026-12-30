@@ -4,6 +4,7 @@ import com.multiclouddrive.common.api.ErrorCode;
 import com.multiclouddrive.common.exception.BusinessException;
 import com.multiclouddrive.recycle.dto.RecycleRestoreRequest;
 import com.multiclouddrive.recycle.dto.RecycleRestoreResponse;
+import com.multiclouddrive.recycle.service.RecycleRestoreService;
 import com.multiclouddrive.snapshot.model.OperationType;
 import com.multiclouddrive.snapshot.service.OperationSnapshotRecorder;
 import com.multiclouddrive.snapshot.service.OperationSnapshotRecorder.NodeChange;
@@ -17,6 +18,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 
 import java.sql.SQLException;
@@ -58,6 +60,12 @@ class RecycleRestoreServiceImplTest {
      */
     @Mock
     private OperationSnapshotRecorder operationSnapshotRecorder;
+
+    /**
+     * Spring 事件发布器模拟对象
+     */
+    @Mock
+    private ApplicationEventPublisher applicationEventPublisher;
 
     /**
      * 被测回收站还原服务
@@ -107,6 +115,7 @@ class RecycleRestoreServiceImplTest {
         assertThat(change.afterState().logicalPath()).isEqualTo("/archive/docs");
         assertThat(change.afterState().originalParentId()).isNull();
         assertThat(change.afterState().deletedAt()).isNull();
+        verify(applicationEventPublisher).publishEvent(new RecycleRestoreService.NodesRestoredEvent(List.of(3L)));
     }
 
     /**
