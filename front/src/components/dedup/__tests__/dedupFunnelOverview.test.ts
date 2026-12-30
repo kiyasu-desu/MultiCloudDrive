@@ -11,6 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   triggerDedupScan: vi.fn(),
   listDedupTasks: vi.fn(),
   getDedupTask: vi.fn(),
+  listDedupGroups: vi.fn(),
   listSources: vi.fn(),
   push: vi.fn(),
   messageSuccess: vi.fn(),
@@ -20,9 +21,12 @@ const apiMocks = vi.hoisted(() => ({
 
 vi.mock('@/api/dedup', () => ({
   DEFAULT_DEDUP_TASK_LIST_LIMIT: 10,
+  DEFAULT_DEDUP_GROUP_PAGE_SIZE: 10,
+  MAX_DEDUP_CLEAN_BATCH_SIZE: 200,
   triggerDedupScan: apiMocks.triggerDedupScan,
   listDedupTasks: apiMocks.listDedupTasks,
-  getDedupTask: apiMocks.getDedupTask
+  getDedupTask: apiMocks.getDedupTask,
+  listDedupGroups: apiMocks.listDedupGroups
 }))
 vi.mock('@/api/sources', () => ({listSources: apiMocks.listSources}))
 vi.mock('vue-router', () => ({useRouter: () => ({push: apiMocks.push})}))
@@ -40,6 +44,21 @@ vi.mock('element-plus', async (importOriginal) => {
 
 import DedupFunnelOverview from '../DedupFunnelOverview.vue'
 import DedupCenterView from '@/views/DedupCenterView.vue'
+
+apiMocks.listDedupGroups.mockResolvedValue({
+  task: null,
+  summary: {
+    totalGroups: 0,
+    pendingGroups: 0,
+    resolvedGroups: 0,
+    initialReclaimableBytes: 0,
+    remainingReclaimableBytes: 0
+  },
+  page: 1,
+  pageSize: 10,
+  total: 0,
+  items: []
+})
 
 const ElButtonStub = defineComponent({
   name: 'ElButton',
@@ -136,7 +155,10 @@ const mountOptions = {
       ElOption: ElOptionStub,
       ElTag: ElTagStub,
       ElAlert: ElAlertStub,
-      ElEmpty: ElEmptyStub
+      ElEmpty: ElEmptyStub,
+      ElInput: true,
+      ElCheckbox: true,
+      ElPagination: true
     }
   }
 }

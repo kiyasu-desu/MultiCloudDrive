@@ -12,6 +12,11 @@ import type {StorageSourceResponse} from '@/api/sources'
 
 const apiMocks = vi.hoisted(() => ({
   listDedupGroups: vi.fn(),
+  listDedupTasks: vi.fn(),
+  getDedupTask: vi.fn(),
+  triggerDedupScan: vi.fn(),
+  listSources: vi.fn(),
+  push: vi.fn(),
   messageSuccess: vi.fn(),
   messageWarning: vi.fn(),
   messageError: vi.fn(),
@@ -22,9 +27,14 @@ vi.mock('@/api/dedup', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/dedup')>()
   return {
     ...actual,
-    listDedupGroups: apiMocks.listDedupGroups
+    listDedupGroups: apiMocks.listDedupGroups,
+    listDedupTasks: apiMocks.listDedupTasks,
+    getDedupTask: apiMocks.getDedupTask,
+    triggerDedupScan: apiMocks.triggerDedupScan
   }
 })
+vi.mock('@/api/sources', () => ({listSources: apiMocks.listSources}))
+vi.mock('vue-router', () => ({useRouter: () => ({push: apiMocks.push})}))
 
 vi.mock('element-plus', async (importOriginal) => {
   const actual = await importOriginal<typeof import('element-plus')>()
@@ -40,6 +50,15 @@ vi.mock('element-plus', async (importOriginal) => {
 })
 
 import DedupGroupListPanel from '../DedupGroupListPanel.vue'
+import DedupCenterView from '@/views/DedupCenterView.vue'
+import {DEDUP_POLL_INTERVAL_MS} from '@/utils/dedup'
+
+const ElCardStub = defineComponent({
+  name: 'ElCard',
+  setup(_, {slots}) {
+    return () => h('div', {class: 'el-card-stub'}, [slots.header?.(), slots.default?.()])
+  }
+})
 
 const ElButtonStub = defineComponent({
   name: 'ElButton',
@@ -204,6 +223,7 @@ const mountOptions = {
   global: {
     stubs: {
       ElButton: ElButtonStub,
+      ElCard: ElCardStub,
       ElInput: ElInputStub,
       ElSelect: ElSelectStub,
       ElOption: ElOptionStub,
@@ -800,5 +820,90 @@ describe('DedupGroupListPanel 智能勾选、防全删守卫与在线预览', ()
     dialog.vm.$emit('update:modelValue', false)
     await nextTick()
     expect(wrapper.find('.vfs-preview-dialog-stub').exists()).toBe(false)
+  })
+})
+
+describe('DedupCenterView 冗余簇面板集成', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.listDedupGroups.mockReset()
+    apiMocks.listDedupTasks.mockReset()
+    apiMocks.getDedupTask.mockReset()
+    apiMocks.triggerDedupScan.mockReset()
+    apiMocks.listSources.mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('mounts completed task group panel and reloads groups when switching historical task', async () => {
+    const latestTask = makeTask({id: 12, duplicateGroups: 1})
+    const olderTask = makeTask({id: 11, duplicateGroups: 2})
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValue([latestTask, olderTask])
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({task: latestTask}))
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(1)
+    expect(apiMocks.listDedupGroups.mock.calls[0][0]).toEqual(
+      expect.objectContaining({taskId: 12})
+    )
+    expect(wrapper.find('.dedup-group-panel').exists()).toBe(true)
+    expect(wrapper.findAll('.group-card')).toHaveLength(1)
+
+    await wrapper.find('select[aria-label="切换历史查重任务"]').setValue('11')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
+    expect(apiMocks.listDedupGroups.mock.calls[1][0]).toEqual(
+      expect.objectContaining({taskId: 11, page: 1})
+    )
+    wrapper.unmount()
+  })
+
+  it('keeps placeholder while task is RUNNING and mounts group panel after polling completes', async () => {
+    vi.useFakeTimers()
+    const runningTask = makeTask({id: 7, status: 'RUNNING', finishedAt: null, durationMs: null})
+    const doneTask = makeTask({id: 7, status: 'COMPLETED'})
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValueOnce([runningTask]).mockResolvedValueOnce([doneTask])
+    apiMocks.getDedupTask.mockResolvedValueOnce(doneTask)
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({task: doneTask}))
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+    expect(wrapper.find('.dedup-group-panel').exists()).toBe(false)
+    expect(wrapper.text()).toContain('正在后台扫描中')
+    expect(apiMocks.listDedupGroups).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(DEDUP_POLL_INTERVAL_MS)
+    await flushPromises()
+    await flushPromises()
+
+    expect(apiMocks.getDedupTask).toHaveBeenCalledWith(7)
+    expect(apiMocks.messageSuccess).toHaveBeenCalledTimes(1)
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledWith(
+      expect.objectContaining({taskId: 7})
+    )
+    expect(wrapper.find('.dedup-group-panel').exists()).toBe(true)
+    expect(wrapper.findAll('.group-card')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('hides group panel and shows failure placeholder when selected task is FAILED', async () => {
+    apiMocks.listSources.mockResolvedValue([makeSource()])
+    apiMocks.listDedupTasks.mockResolvedValue([
+      makeTask({id: 15, status: 'FAILED', errorMessage: '远端存储读取失败', finishedAt: null, durationMs: null})
+    ])
+
+    const wrapper = mount(DedupCenterView, mountOptions)
+    await flushPromises()
+
+    expect(wrapper.find('.dedup-group-panel').exists()).toBe(false)
+    expect(wrapper.text()).toContain('未生成冗余簇对比结果')
+    expect(apiMocks.listDedupGroups).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })
