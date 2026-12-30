@@ -1,0 +1,526 @@
+// @vitest-environment happy-dom
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest'
+import {flushPromises, mount} from '@vue/test-utils'
+import {defineComponent, h} from 'vue'
+import type {
+  DedupGroupItemResponse,
+  DedupGroupPageResponse,
+  DedupGroupResponse,
+  DedupTaskResponse
+} from '@/api/dedup'
+import type {StorageSourceResponse} from '@/api/sources'
+
+const apiMocks = vi.hoisted(() => ({
+  listDedupGroups: vi.fn(),
+  messageSuccess: vi.fn(),
+  messageWarning: vi.fn(),
+  messageError: vi.fn(),
+  messageInfo: vi.fn()
+}))
+
+vi.mock('@/api/dedup', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/dedup')>()
+  return {
+    ...actual,
+    listDedupGroups: apiMocks.listDedupGroups
+  }
+})
+
+vi.mock('element-plus', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('element-plus')>()
+  return {
+    ...actual,
+    ElMessage: {
+      success: apiMocks.messageSuccess,
+      warning: apiMocks.messageWarning,
+      error: apiMocks.messageError,
+      info: apiMocks.messageInfo
+    }
+  }
+})
+
+import DedupGroupListPanel from '../DedupGroupListPanel.vue'
+
+const ElButtonStub = defineComponent({
+  name: 'ElButton',
+  props: {disabled: Boolean, loading: Boolean, type: String, nativeType: String, link: Boolean},
+  emits: ['click'],
+  setup(props, {slots, emit}) {
+    return () =>
+      h(
+        'button',
+        {
+          type: props.nativeType ?? 'button',
+          disabled: props.disabled || props.loading,
+          onClick: (event: MouseEvent) => {
+            if (!props.disabled && !props.loading) emit('click', event)
+          }
+        },
+        slots.default?.()
+      )
+  }
+})
+
+const ElInputStub = defineComponent({
+  name: 'ElInput',
+  props: {modelValue: String, placeholder: String, ariaLabel: String},
+  emits: ['update:modelValue', 'input', 'clear'],
+  setup(props, {emit}) {
+    return () =>
+      h('input', {
+        value: props.modelValue ?? '',
+        placeholder: props.placeholder,
+        'aria-label': props.ariaLabel,
+        onInput: (event: Event) => {
+          const value = (event.target as HTMLInputElement).value
+          emit('update:modelValue', value)
+          emit('input', value)
+        },
+        onKeyup: (event: KeyboardEvent) => {
+          if (event.key === 'Enter') emit('clear')
+        }
+      })
+  }
+})
+
+const ElSelectStub = defineComponent({
+  name: 'ElSelect',
+  props: {modelValue: [String, Number], ariaLabel: String},
+  emits: ['update:modelValue'],
+  setup(props, {slots, emit}) {
+    return () =>
+      h(
+        'select',
+        {
+          value: props.modelValue,
+          'aria-label': props.ariaLabel,
+          onChange: (event: Event) => {
+            emit('update:modelValue', (event.target as HTMLSelectElement).value)
+          }
+        },
+        slots.default?.()
+      )
+  }
+})
+
+const ElOptionStub = defineComponent({
+  name: 'ElOption',
+  props: {label: String, value: [String, Number]},
+  setup(props) {
+    return () => h('option', {value: props.value}, props.label)
+  }
+})
+
+const ElTagStub = defineComponent({
+  name: 'ElTag',
+  setup(_, {slots}) {
+    return () => h('span', {class: 'el-tag-stub'}, slots.default?.())
+  }
+})
+
+const ElAlertStub = defineComponent({
+  name: 'ElAlert',
+  props: {title: String, description: String, type: String},
+  setup(props, {slots}) {
+    return () =>
+      h('div', {'data-alert-type': props.type, class: 'el-alert-stub'}, [
+        props.title ? h('strong', props.title) : null,
+        props.description ? h('p', props.description) : null,
+        slots.default?.()
+      ])
+  }
+})
+
+const ElEmptyStub = defineComponent({
+  name: 'ElEmpty',
+  props: {description: String},
+  setup(props, {slots}) {
+    return () => h('div', {class: 'el-empty-stub'}, [h('p', props.description), slots.default?.()])
+  }
+})
+
+const ElPaginationStub = defineComponent({
+  name: 'ElPagination',
+  props: {
+    currentPage: Number,
+    pageSize: Number,
+    pageSizes: Array,
+    total: Number
+  },
+  emits: ['current-change', 'size-change'],
+  setup(props) {
+    return () =>
+      h('div', {
+        class: 'el-pagination-stub',
+        'data-page': props.currentPage,
+        'data-page-size': props.pageSize,
+        'data-total': props.total
+      })
+  }
+})
+
+const mountOptions = {
+  global: {
+    stubs: {
+      ElButton: ElButtonStub,
+      ElInput: ElInputStub,
+      ElSelect: ElSelectStub,
+      ElOption: ElOptionStub,
+      ElTag: ElTagStub,
+      ElAlert: ElAlertStub,
+      ElEmpty: ElEmptyStub,
+      ElPagination: ElPaginationStub
+    }
+  }
+}
+
+function makeSource(overrides: Partial<StorageSourceResponse> = {}): StorageSourceResponse {
+  return {
+    id: 1,
+    name: '本地主盘',
+    sourceType: 'LOCAL',
+    basePath: '/data',
+    totalBytes: 102400,
+    usedBytes: 4096,
+    quotaBytes: null,
+    priorityWeight: 50,
+    healthStatus: 'ONLINE',
+    lastLatencyMs: 2,
+    lastProbedAt: '2026-12-30T10:00:00Z',
+    createdAt: '2026-12-30T00:00:00Z',
+    updatedAt: '2026-12-30T00:00:00Z',
+    endpoint: null,
+    region: null,
+    bucket: null,
+    maskedAccessKey: null,
+    pathStyleAccess: null,
+    username: null,
+    secretKeyConfigured: false,
+    passwordConfigured: false,
+    ...overrides
+  }
+}
+
+function makeTask(overrides: Partial<DedupTaskResponse> = {}): DedupTaskResponse {
+  return {
+    id: 11,
+    scopeSourceId: null,
+    scopeSourceName: null,
+    status: 'COMPLETED',
+    scannedFiles: 100,
+    l1Candidates: 40,
+    l2Candidates: 15,
+    duplicateGroups: 5,
+    reclaimableBytes: 20480,
+    errorMessage: null,
+    startedAt: '2026-12-30T10:00:00Z',
+    finishedAt: '2026-12-30T10:00:01Z',
+    durationMs: 1000,
+    ...overrides
+  }
+}
+
+function makeItem(overrides: Partial<DedupGroupItemResponse> = {}): DedupGroupItemResponse {
+  return {
+    itemId: 1,
+    groupId: 101,
+    virtualNodeId: 501,
+    parentId: 10,
+    fileName: 'report.pdf',
+    logicalPath: '/docs/report.pdf',
+    fileSize: 4096,
+    mimeType: 'application/pdf',
+    nodeStatus: 'ACTIVE',
+    storageSourceId: 1,
+    storageSourceName: '本地主盘',
+    storageSourceType: 'LOCAL',
+    storageHealthStatus: 'ONLINE',
+    recommended: false,
+    actionStatus: 'PENDING',
+    createdAt: '2026-12-29T10:00:00Z',
+    updatedAt: '2026-12-30T09:00:00Z',
+    ...overrides
+  }
+}
+
+function makeGroup(overrides: Partial<DedupGroupResponse> = {}): DedupGroupResponse {
+  return {
+    id: 101,
+    taskId: 11,
+    matchType: 'EXACT_SHA256',
+    fingerprint: 'a'.repeat(24) + 'b'.repeat(24) + 'c'.repeat(16),
+    fileSize: 4096,
+    fileCount: 3,
+    activeFileCount: 2,
+    reclaimableBytes: 8192,
+    remainingReclaimableBytes: 4096,
+    groupStatus: 'PENDING',
+    items: [
+      makeItem({itemId: 1, virtualNodeId: 501, recommended: true}),
+      makeItem({
+        itemId: 2,
+        virtualNodeId: 502,
+        fileName: 'report-copy.pdf',
+        logicalPath: '/bak/report-copy.pdf',
+        storageSourceId: 2,
+        storageSourceName: 'S3 备份',
+        storageSourceType: 'S3',
+        storageHealthStatus: 'DEGRADED',
+        actionStatus: 'KEPT'
+      })
+    ],
+    ...overrides
+  }
+}
+
+function makePage(overrides: Partial<DedupGroupPageResponse> = {}): DedupGroupPageResponse {
+  return {
+    task: makeTask(),
+    summary: {
+      totalGroups: 5,
+      pendingGroups: 3,
+      resolvedGroups: 2,
+      initialReclaimableBytes: 20480,
+      remainingReclaimableBytes: 12288
+    },
+    page: 1,
+    pageSize: 10,
+    total: 5,
+    items: [makeGroup()],
+    ...overrides
+  }
+}
+
+function findButton(wrapper: ReturnType<typeof mount>, text: string) {
+  const button = wrapper.findAll('button').find((item) => item.text().trim() === text)
+  expect(button, `未找到按钮「${text}」`).toBeDefined()
+  return button!
+}
+
+describe('DedupGroupListPanel 列表与筛选', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    apiMocks.listDedupGroups.mockReset()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('renders task summary, group metrics, short fingerprint tooltip and member badges', async () => {
+    const group = makeGroup({
+      items: [
+        makeItem({itemId: 1, recommended: true, storageHealthStatus: 'BROKEN' as never}),
+        makeItem({
+          itemId: 2,
+          virtualNodeId: 502,
+          fileName: 'report-copy.pdf',
+          logicalPath: '/bak/report-copy.pdf',
+          nodeStatus: 'RECYCLED',
+          storageSourceId: 2,
+          storageSourceName: 'S3 备份',
+          storageSourceType: 'S3',
+          storageHealthStatus: 'DEGRADED',
+          actionStatus: 'CLEANED'
+        })
+      ]
+    })
+    apiMocks.listDedupGroups.mockResolvedValue(makePage({items: [group]}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: [makeSource()]}
+    })
+    await flushPromises()
+
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(1)
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: 11,
+        keyword: undefined,
+        storageSourceId: undefined,
+        status: 'ALL',
+        sortBy: 'reclaimableBytes',
+        sortOrder: 'desc',
+        page: 1,
+        pageSize: 10
+      })
+    )
+
+    const text = wrapper.text()
+    expect(text).toContain('冗余簇总数')
+    expect(text).toContain('剩余可释放空间')
+    expect(text).toContain('12 KB')
+    expect(text).toContain('20 KB')
+    expect(text).toContain('SHA-256 精确匹配')
+    expect(text).toContain('待处理')
+    expect(text).toContain('单文件 4 KB')
+    expect(text).toContain('活跃副本 2 / 3 份')
+    expect(text).toContain('剩余可释放 4 KB')
+    expect(text).toContain('推荐保留')
+    expect(text).toContain('本地主盘')
+    expect(text).toContain('S3 备份')
+    expect(text).toContain('本地磁盘')
+    expect(text).toContain('未知')
+    expect(text).toContain('回收站中')
+    expect(text).toContain('已移入回收站')
+
+    const fingerprint = wrapper.find('.fingerprint')
+    expect(fingerprint.attributes('title')).toBe(group.fingerprint)
+    expect(fingerprint.text()).toContain(`${group.fingerprint.slice(0, 12)}...${group.fingerprint.slice(-6)}`)
+  })
+
+  it('debounces keyword search, resets pagination on filter changes and avoids duplicate reset requests', async () => {
+    vi.useFakeTimers()
+    apiMocks.listDedupGroups.mockResolvedValue(makePage())
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {
+        taskId: 11,
+        sources: [makeSource(), makeSource({id: 2, name: 'S3 备份', sourceType: 'S3'})]
+      }
+    })
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(1)
+
+    await wrapper.find('select[aria-label="按冗余簇状态筛选"]').setValue('PENDING')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
+    expect(apiMocks.listDedupGroups.mock.calls[1][0]).toEqual(
+      expect.objectContaining({status: 'PENDING', page: 1})
+    )
+
+    await wrapper.find('select[aria-label="按存储源筛选冗余簇"]').setValue('2')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(3)
+    expect(apiMocks.listDedupGroups.mock.calls[2][0]).toEqual(
+      expect.objectContaining({storageSourceId: 2, page: 1})
+    )
+
+    await wrapper.find('select[aria-label="冗余簇排序方式"]').setValue('fileSize-asc')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(4)
+    expect(apiMocks.listDedupGroups.mock.calls[3][0]).toEqual(
+      expect.objectContaining({sortBy: 'fileSize', sortOrder: 'asc', page: 1})
+    )
+
+    const keywordInput = wrapper.find('input[aria-label="按文件名、逻辑路径或指纹搜索冗余簇"]')
+    await keywordInput.setValue('  report  ')
+    await vi.advanceTimersByTimeAsync(200)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(4)
+    await vi.advanceTimersByTimeAsync(60)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(5)
+    expect(apiMocks.listDedupGroups.mock.calls[4][0]).toEqual(
+      expect.objectContaining({keyword: 'report', page: 1})
+    )
+
+    await findButton(wrapper, '重置筛选').trigger('click')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(6)
+    expect(apiMocks.listDedupGroups.mock.calls[5][0]).toEqual(
+      expect.objectContaining({
+        keyword: undefined,
+        storageSourceId: undefined,
+        status: 'ALL',
+        sortBy: 'reclaimableBytes',
+        sortOrder: 'desc',
+        page: 1
+      })
+    )
+    expect((keywordInput.element as HTMLInputElement).value).toBe('')
+  })
+
+  it('supports pagination changes and recovers when current page becomes empty', async () => {
+    apiMocks.listDedupGroups
+      .mockResolvedValueOnce(makePage({total: 25, page: 1, pageSize: 10}))
+      .mockResolvedValueOnce(makePage({total: 25, page: 2, pageSize: 10}))
+      .mockResolvedValueOnce(makePage({total: 25, page: 1, pageSize: 20}))
+      .mockResolvedValueOnce(makePage({total: 25, page: 4, pageSize: 20, items: []}))
+      .mockResolvedValueOnce(makePage({total: 25, page: 2, pageSize: 20}))
+
+    const wrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+
+    const pagination = wrapper.findComponent({name: 'ElPagination'})
+    pagination.vm.$emit('current-change', 2)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
+    expect(apiMocks.listDedupGroups.mock.calls[1][0]).toEqual(expect.objectContaining({page: 2}))
+
+    pagination.vm.$emit('size-change', 20)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(3)
+    expect(apiMocks.listDedupGroups.mock.calls[2][0]).toEqual(
+      expect.objectContaining({page: 1, pageSize: 20})
+    )
+
+    pagination.vm.$emit('current-change', 4)
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(5)
+    expect(apiMocks.listDedupGroups.mock.calls[4][0]).toEqual(expect.objectContaining({page: 2}))
+    expect(wrapper.findAll('.group-card')).toHaveLength(1)
+  })
+
+  it('renders empty states for missing completed task, filtered empty result, and retries on error', async () => {
+    apiMocks.listDedupGroups.mockResolvedValueOnce({
+      ...makePage(),
+      task: null,
+      summary: {
+        totalGroups: 0,
+        pendingGroups: 0,
+        resolvedGroups: 0,
+        initialReclaimableBytes: 0,
+        remainingReclaimableBytes: 0
+      },
+      total: 0,
+      items: []
+    })
+    const noTaskWrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: null, sources: []}
+    })
+    await flushPromises()
+    expect(noTaskWrapper.find('.el-empty-stub').text()).toContain('暂无已完成查重任务')
+    expect(apiMocks.listDedupGroups.mock.calls[0][0]).toEqual(
+      expect.objectContaining({taskId: undefined})
+    )
+    noTaskWrapper.unmount()
+    apiMocks.listDedupGroups.mockClear()
+
+    apiMocks.listDedupGroups
+      .mockResolvedValueOnce(makePage({total: 0, items: []}))
+      .mockResolvedValueOnce(makePage({total: 0, items: []}))
+    const filteredWrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+    expect(filteredWrapper.find('.el-empty-stub').text()).toContain('未发现可展示的重复文件冗余簇')
+    await filteredWrapper.find('select[aria-label="按冗余簇状态筛选"]').setValue('RESOLVED')
+    await flushPromises()
+    expect(filteredWrapper.find('.el-empty-stub').text()).toContain('没有匹配的冗余簇')
+    expect(findButton(filteredWrapper, '重置筛选')).toBeDefined()
+    filteredWrapper.unmount()
+    apiMocks.listDedupGroups.mockClear()
+
+    apiMocks.listDedupGroups
+      .mockRejectedValueOnce(new Error('后端暂不可用'))
+      .mockResolvedValueOnce(makePage())
+    const errorWrapper = mount(DedupGroupListPanel, {
+      ...mountOptions,
+      props: {taskId: 11, sources: []}
+    })
+    await flushPromises()
+    expect(errorWrapper.find('[data-alert-type="error"]').text()).toContain('后端暂不可用')
+    await findButton(errorWrapper, '重新加载').trigger('click')
+    await flushPromises()
+    expect(apiMocks.listDedupGroups).toHaveBeenCalledTimes(2)
+    expect(errorWrapper.findAll('.group-card')).toHaveLength(1)
+  })
+})
