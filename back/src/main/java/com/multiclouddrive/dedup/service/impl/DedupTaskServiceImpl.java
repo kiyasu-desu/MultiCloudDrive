@@ -176,7 +176,7 @@ public class DedupTaskServiceImpl implements DedupTaskService, ApplicationListen
             // 须在 execute 前设置活跃任务标识，避免极快执行器先清空再被回写导致锁泄漏
             activeTaskId.set(taskId);
             try {
-                dedupScanTaskExecutor.execute(() -> runAsyncScan(taskId));
+                dedupScanTaskExecutor.execute(() -> runAsyncScan(taskId, scopeSourceId));
             } catch (RuntimeException | Error ex) {
                 activeTaskId.compareAndSet(taskId, null);
                 markTaskFailedSafely(taskId, SUBMISSION_FAILED_MESSAGE);
@@ -294,9 +294,9 @@ public class DedupTaskServiceImpl implements DedupTaskService, ApplicationListen
         return new PreparedScan(task, scopeSourceName);
     }
 
-    private void runAsyncScan(Long taskId) {
+    private void runAsyncScan(Long taskId, Long expectedScopeSourceId) {
         try {
-            dedupFunnelExecutor.executeTask(taskId, dedupProperties.toExecutionOptions());
+            dedupFunnelExecutor.executeTask(taskId, expectedScopeSourceId, dedupProperties.toExecutionOptions());
         } catch (RuntimeException | Error ex) {
             log.error("异步查重任务执行异常: taskId={}, errorType={}", taskId, ex.getClass().getSimpleName());
             markTaskFailedSafely(taskId, UNEXPECTED_EXECUTION_MESSAGE);
@@ -330,7 +330,7 @@ public class DedupTaskServiceImpl implements DedupTaskService, ApplicationListen
         if (sources == null || sources.isEmpty()) {
             return Map.of();
         }
-        Map<Long, String> sourceNameMap = new HashMap<>(Math.max(16, (int) (sources.size() / 0.75F) + 1));
+        Map<Long, String> sourceNameMap = HashMap.newHashMap(sources.size());
         for (StorageSource source : sources) {
             if (source.getId() != null) {
                 sourceNameMap.put(source.getId(), source.getName());

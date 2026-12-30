@@ -14,6 +14,7 @@ import org.apache.ibatis.annotations.Update;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.TreeSet;
 
 /**
  * 冗余簇成员明细表 {@code dedup_group_item} Mapper 接口
@@ -25,6 +26,11 @@ public interface DedupGroupItemMapper extends BaseMapper<DedupGroupItem> {
      * 单条多行 {@code INSERT} 最大分片行数
      */
     int INSERT_BATCH_CHUNK_SIZE = 500;
+
+    /**
+     * 批量状态更新与回滚复位锁行查询单批最大绑定 ID 数（远低于 PostgreSQL 参数上限）
+     */
+    int UPDATE_BATCH_CHUNK_SIZE = 1000;
 
     /**
      * 批量插入单分片冗余簇成员记录
@@ -191,7 +197,28 @@ public interface DedupGroupItemMapper extends BaseMapper<DedupGroupItem> {
         if (restoredNodeIds == null || restoredNodeIds.isEmpty()) {
             return List.of();
         }
-        return selectItemIdsToResetForUpdateInternal(restoredNodeIds);
+        TreeSet<Long> uniqueIds = new TreeSet<>();
+        for (Long nodeId : restoredNodeIds) {
+            if (nodeId != null) {
+                uniqueIds.add(nodeId);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return List.of();
+        }
+        if (uniqueIds.size() <= UPDATE_BATCH_CHUNK_SIZE) {
+            return selectItemIdsToResetForUpdateInternal(uniqueIds);
+        }
+        List<Long> idList = new ArrayList<>(uniqueIds);
+        TreeSet<Long> lockedItemIds = new TreeSet<>();
+        for (int i = 0; i < idList.size(); i += UPDATE_BATCH_CHUNK_SIZE) {
+            int end = Math.min(idList.size(), i + UPDATE_BATCH_CHUNK_SIZE);
+            List<Long> chunk = selectItemIdsToResetForUpdateInternal(idList.subList(i, end));
+            if (chunk != null && !chunk.isEmpty()) {
+                lockedItemIds.addAll(chunk);
+            }
+        }
+        return new ArrayList<>(lockedItemIds);
     }
 
     /**
@@ -226,7 +253,25 @@ public interface DedupGroupItemMapper extends BaseMapper<DedupGroupItem> {
         if (itemIds == null || itemIds.isEmpty() || actionStatus == null) {
             return 0;
         }
-        return updateActionStatusByIdsInternal(itemIds, actionStatus);
+        TreeSet<Long> uniqueIds = new TreeSet<>();
+        for (Long itemId : itemIds) {
+            if (itemId != null) {
+                uniqueIds.add(itemId);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return 0;
+        }
+        if (uniqueIds.size() <= UPDATE_BATCH_CHUNK_SIZE) {
+            return updateActionStatusByIdsInternal(uniqueIds, actionStatus);
+        }
+        List<Long> idList = new ArrayList<>(uniqueIds);
+        int totalUpdated = 0;
+        for (int i = 0; i < idList.size(); i += UPDATE_BATCH_CHUNK_SIZE) {
+            int end = Math.min(idList.size(), i + UPDATE_BATCH_CHUNK_SIZE);
+            totalUpdated += updateActionStatusByIdsInternal(idList.subList(i, end), actionStatus);
+        }
+        return totalUpdated;
     }
 
     /**

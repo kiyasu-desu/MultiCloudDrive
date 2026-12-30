@@ -53,9 +53,9 @@ public class DedupProperties {
         public static final int DEFAULT_MAX_POOL_SIZE = 1;
 
         /**
-         * 线程池默认队列容量（0 表示直接拒绝多余并发提交）
+         * 线程池默认队列容量（容量 1 吸收单线程退出交接窗口，并发互斥由锁与数据库检查兜底）
          */
-        public static final int DEFAULT_QUEUE_CAPACITY = 0;
+        public static final int DEFAULT_QUEUE_CAPACITY = 1;
 
         /**
          * 优雅停机默认等待在途任务完成秒数

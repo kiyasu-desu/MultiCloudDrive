@@ -240,6 +240,15 @@ class DedupGroupQueryIntegrationTest {
             .andExpect(jsonPath("$.data.items[0].activeFileCount").value(1))
             .andExpect(jsonPath("$.data.items[0].remainingReclaimableBytes").value(0))
             .andExpect(jsonPath("$.data.items[0].items[1].nodeStatus").value("RECYCLED"));
+
+        // 模拟成员被彻底销毁（PURGED 且 file_object_id = NULL），验证 LEFT JOIN 与空值脱敏契约
+        jdbcTemplate.update("UPDATE virtual_node SET status = 'PURGED', file_object_id = NULL WHERE id = ?", g2n2.getId());
+        mockMvc.perform(get("/api/v1/dedup/groups").param("taskId", String.valueOf(task.getId())).param("status", "RESOLVED"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].id").value(g2.getId()))
+            .andExpect(jsonPath("$.data.items[0].items[1].nodeStatus").value("PURGED"))
+            .andExpect(jsonPath("$.data.items[0].items[1].fileSize").doesNotExist())
+            .andExpect(jsonPath("$.data.items[0].items[1].storageSourceId").doesNotExist());
     }
 
     private StorageSource createSource(String suffix, int weight) {

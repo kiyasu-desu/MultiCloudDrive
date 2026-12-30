@@ -31,6 +31,16 @@ public interface DedupFunnelExecutor {
     DedupTask executeTask(Long taskId, ExecutionOptions options);
 
     /**
+     * 使用指定执行参数与期望扫描范围运行查重任务（防止空存储源被并发删除导致外键置空并静默升级为全库扫描）
+     *
+     * @param taskId                处于 {@code RUNNING} 状态的查重任务主键 ID
+     * @param expectedScopeSourceId 触发时固化的可选目标存储源 ID（全库扫描时为 {@code null}）
+     * @param options               熔断阈值与告警摘要截断参数
+     * @return 执行收敛后的最新查重任务记录
+     */
+    DedupTask executeTask(Long taskId, Long expectedScopeSourceId, ExecutionOptions options);
+
+    /**
      * 查重漏斗执行参数
      *
      * @param sourceFailureCircuitThreshold 单任务内同存储源连续 {@code 503} 熔断阈值（须 {@code >= 1}）

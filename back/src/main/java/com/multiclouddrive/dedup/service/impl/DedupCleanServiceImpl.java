@@ -106,7 +106,7 @@ public class DedupCleanServiceImpl implements DedupCleanService {
             virtualNodeMapper.selectSubtreeAndAncestorsForUpdate(allSiblingNodeIds, null)
         );
         List<DedupGroupItem> lockedSiblings = dedupGroupItemMapper.selectByGroupIdsForUpdate(affectedGroupIds);
-        Map<Long, DedupGroupItem> lockedItemById = new HashMap<>(Math.max(16, lockedSiblings.size() * 2));
+        Map<Long, DedupGroupItem> lockedItemById = HashMap.newHashMap(lockedSiblings.size());
         Map<Long, List<DedupGroupItem>> siblingsByGroupId = new LinkedHashMap<>();
         for (DedupGroupItem item : lockedSiblings) {
             lockedItemById.put(item.getId(), item);
@@ -126,8 +126,9 @@ public class DedupCleanServiceImpl implements DedupCleanService {
             targetNodeIdSet.add(targetNode.getId());
         }
 
-        // 第三步：逐簇校验至少保留 1 份完整活跃副本，计算 KEPT 项与物理对象去重释放空间
+        // 第三步：逐簇校验至少保留 1 份完整活跃副本，计算 KEPT 项、脏态复位项与物理对象去重释放空间
         List<Long> keptItemIds = new ArrayList<>();
+        List<Long> resetPendingItemIds = new ArrayList<>();
         long estimatedReclaimableBytes = 0L;
         for (Long groupId : affectedGroupIds) {
             DedupGroup group = groupById.get(groupId);
@@ -155,6 +156,13 @@ public class DedupCleanServiceImpl implements DedupCleanService {
             }
             if (survivingActive.size() == 1) {
                 keptItemIds.add(survivingActive.getFirst().getId());
+            } else {
+                // 若仍有多份活跃副本且历史遗留 KEPT/CLEANED 状态，顺带复位回 PENDING 保持语义一致
+                for (DedupGroupItem survivor : survivingActive) {
+                    if (survivor.getActionStatus() != DedupItemActionStatus.PENDING) {
+                        resetPendingItemIds.add(survivor.getId());
+                    }
+                }
             }
             long fileSize = group.getFileSize() != null ? Math.max(0L, group.getFileSize()) : 0L;
             int freedObjects = Math.max(0, beforeFoIds.size() - afterFoIds.size());
@@ -170,6 +178,9 @@ public class DedupCleanServiceImpl implements DedupCleanService {
         dedupGroupItemMapper.updateActionStatusByIds(uniqueItemIds, DedupItemActionStatus.CLEANED);
         if (!keptItemIds.isEmpty()) {
             dedupGroupItemMapper.updateActionStatusByIds(keptItemIds, DedupItemActionStatus.KEPT);
+        }
+        if (!resetPendingItemIds.isEmpty()) {
+            dedupGroupItemMapper.updateActionStatusByIds(resetPendingItemIds, DedupItemActionStatus.PENDING);
         }
         log.info("冗余副本安全清洗完成: taskId={}, batchId={}, cleaned={}, groups={}, estimatedBytes={}",
             taskId, softDeleteResp.batchId(), uniqueItemIds.size(), affectedGroupIds.size(), estimatedReclaimableBytes);
@@ -200,7 +211,7 @@ public class DedupCleanServiceImpl implements DedupCleanService {
         if (groups == null || groups.size() != groupIds.size()) {
             throw new BusinessException(ErrorCode.NOT_FOUND, "部分关联的冗余簇不存在");
         }
-        Map<Long, DedupGroup> groupById = new HashMap<>(Math.max(16, groups.size() * 2));
+        Map<Long, DedupGroup> groupById = HashMap.newHashMap(groups.size());
         Long expectedTaskId = null;
         for (DedupGroup group : groups) {
             if (expectedTaskId == null) {
@@ -241,8 +252,17 @@ public class DedupCleanServiceImpl implements DedupCleanService {
                 return false;
             }
             VirtualNode ancestor = lockedNodesById.get(parentId);
-            if (ancestor == null
-                || ancestor.getNodeType() != VirtualNodeType.DIR
+            if (ancestor == null) {
+                // READ COMMITTED EPQ 防护：等锁期间兄弟节点若被并发迁入/还原到新活跃目录，立即报 409 避免误标 KEPT
+                VirtualNode liveAncestor = virtualNodeMapper.selectById(parentId);
+                if (liveAncestor != null
+                    && liveAncestor.getNodeType() == VirtualNodeType.DIR
+                    && liveAncestor.getStatus() == VirtualNodeStatus.ACTIVE) {
+                    throw new BusinessException(ErrorCode.CONFLICT, "目录结构正在被并发修改，请刷新后重试");
+                }
+                return false;
+            }
+            if (ancestor.getNodeType() != VirtualNodeType.DIR
                 || ancestor.getStatus() != VirtualNodeStatus.ACTIVE) {
                 return false;
             }

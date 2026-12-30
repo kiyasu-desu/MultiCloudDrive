@@ -28,6 +28,7 @@ import java.io.InputStream;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 
 /**
  * 面向异构存储源的按需 L2/L3 双哈希懒加载器实现
@@ -170,9 +171,10 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
     private HashLoadOutcome loadLargeFileQuickHash(TargetObject target, PreparedSource prepared, LoadContext context) {
         long fileSize = target.fileSize();
         long tailStart = fileSize - FileHashSupport.QUICK_HASH_SEGMENT_BYTES;
-        long tailEnd = fileSize - 1L;
+        // 尾部区间多探测 1 字节，利用适配器 EOF 安全截断契约检出远端大文件扩容
+        long tailEnd = fileSize < Long.MAX_VALUE ? fileSize : fileSize - 1L;
         byte[] head = new byte[FileHashSupport.QUICK_HASH_SEGMENT_BYTES];
-        byte[] tail = new byte[FileHashSupport.QUICK_HASH_SEGMENT_BYTES];
+        byte[] tailProbe = new byte[FileHashSupport.QUICK_HASH_SEGMENT_BYTES + EXTRA_PROBE_BYTE];
         try {
             try (InputStream headStream = prepared.adapter().openRangeStream(
                 prepared.config(), target.objectKey(), ZERO_BYTES, HEAD_SEGMENT_END
@@ -183,15 +185,20 @@ public class DedupHashLoaderImpl implements DedupHashLoader {
                     return contentDriftOutcome(target, "头部 4 KB 分片不足");
                 }
             }
+            int tailRead;
             try (InputStream tailStream = prepared.adapter().openRangeStream(
                 prepared.config(), target.objectKey(), tailStart, tailEnd
             )) {
-                int tailRead = readUpTo(tailStream, tail, tail.length);
+                tailRead = readUpTo(tailStream, tailProbe, tailProbe.length);
                 context.recordRemoteReadSuccess(target.storageSourceId());
-                if (tailRead != tail.length) {
-                    return contentDriftOutcome(target, "尾部 4 KB 分片不足");
-                }
             }
+            if (tailRead < FileHashSupport.QUICK_HASH_SEGMENT_BYTES) {
+                return contentDriftOutcome(target, "尾部 4 KB 分片不足");
+            }
+            if (tailRead > FileHashSupport.QUICK_HASH_SEGMENT_BYTES) {
+                return contentDriftOutcome(target, "远端大文件发生扩容，尾部字节超出预期大小");
+            }
+            byte[] tail = Arrays.copyOf(tailProbe, FileHashSupport.QUICK_HASH_SEGMENT_BYTES);
             String quickHash = FileHashSupport.computeQuickHashFromSegments(head, tail, fileSize);
             fileObjectMapper.updateQuickHashIfAbsent(target.fileObjectId(), quickHash, nowMicros());
             return HashLoadOutcome.loaded(quickHash, null, target.storageSourceId());

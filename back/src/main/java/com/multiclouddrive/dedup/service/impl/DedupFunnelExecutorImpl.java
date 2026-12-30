@@ -114,6 +114,14 @@ public class DedupFunnelExecutorImpl implements DedupFunnelExecutor {
      */
     @Override
     public DedupTask executeTask(Long taskId, ExecutionOptions options) {
+        return executeTask(taskId, null, options);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public DedupTask executeTask(Long taskId, Long expectedScopeSourceId, ExecutionOptions options) {
         Objects.requireNonNull(taskId, "查重任务 ID 不能为空");
         Objects.requireNonNull(options, "查重执行参数不能为空");
 
@@ -124,12 +132,21 @@ public class DedupFunnelExecutorImpl implements DedupFunnelExecutor {
         if (task.getStatus() != DedupTaskStatus.RUNNING) {
             throw new BusinessException(ErrorCode.CONFLICT, "仅允许执行处于 RUNNING 状态的查重任务");
         }
+        if (expectedScopeSourceId != null && !expectedScopeSourceId.equals(task.getScopeSourceId())) {
+            log.warn("查重任务目标存储源在执行前已变更或被删除，终止任务防范围漂移: taskId={}, expectedSourceId={}, actualSourceId={}",
+                taskId, expectedScopeSourceId, task.getScopeSourceId());
+            dedupTaskMapper.markFailed(
+                taskId, ZERO_COUNT, ZERO_COUNT, ZERO_COUNT, "扫描目标存储源已被删除，任务终止", nowMicros()
+            );
+            return dedupTaskMapper.selectById(taskId);
+        }
+        Long effectiveScopeSourceId = expectedScopeSourceId != null ? expectedScopeSourceId : task.getScopeSourceId();
 
         int scannedFiles = ZERO_COUNT;
         int l1Candidates = ZERO_COUNT;
         int l2Candidates = ZERO_COUNT;
         try {
-            List<DedupScanCandidate> scanned = dedupTaskMapper.selectScanCandidates(task.getScopeSourceId());
+            List<DedupScanCandidate> scanned = dedupTaskMapper.selectScanCandidates(effectiveScopeSourceId);
             if (scanned == null) {
                 scanned = List.of();
             }
@@ -169,7 +186,7 @@ public class DedupFunnelExecutorImpl implements DedupFunnelExecutor {
 
             // 短事务内实时复核 ACTIVE 状态、重算推荐主版本与可释放空间并原子落库
             persistVerifiedGroups(
-                taskId, task.getScopeSourceId(), scannedFiles, l1Candidates, l2Candidates, l3Buckets, warningSummary
+                taskId, effectiveScopeSourceId, scannedFiles, l1Candidates, l2Candidates, l3Buckets, warningSummary
             );
             return dedupTaskMapper.selectById(taskId);
         } catch (RuntimeException ex) {

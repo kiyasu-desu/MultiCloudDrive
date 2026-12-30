@@ -18,6 +18,7 @@ import com.multiclouddrive.vfs.model.VirtualNodeType;
 import com.multiclouddrive.vfs.support.VfsPathSupport;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -67,6 +68,11 @@ public class RecycleRestoreServiceImpl implements RecycleRestoreService {
      * 同事务操作快照记录服务
      */
     private final OperationSnapshotRecorder operationSnapshotRecorder;
+
+    /**
+     * Spring 应用事件发布器，用于同事务解耦通知查重等下游模块复位成员状态
+     */
+    private final ApplicationEventPublisher applicationEventPublisher;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -122,9 +128,34 @@ public class RecycleRestoreServiceImpl implements RecycleRestoreService {
         }
 
         String batchId = operationSnapshotRecorder.recordBatch(OperationType.RESTORE, snapshotChanges);
+        publishRestoredFileEvents(topPlans, descendantUpdates, lockedById);
         log.info("批量还原回收站节点成功: batchId={}, restored={}, cascaded={}, fallbackToRoot={}",
             batchId, topPlans.size(), descendantUpdates.size(), fallbackCount);
         return new RecycleRestoreResponse(batchId, topPlans.size(), descendantUpdates.size(), fallbackCount, items);
+    }
+
+    private void publishRestoredFileEvents(
+        List<RestorePlan> topPlans,
+        List<DescendantUpdate> descendantUpdates,
+        Map<Long, VirtualNode> lockedById
+    ) {
+        List<Long> restoredFileNodeIds = new ArrayList<>(topPlans.size() + descendantUpdates.size());
+        for (RestorePlan plan : topPlans) {
+            if (plan.node().getNodeType() == VirtualNodeType.FILE && plan.node().getId() != null) {
+                restoredFileNodeIds.add(plan.node().getId());
+            }
+        }
+        for (DescendantUpdate update : descendantUpdates) {
+            VirtualNode node = lockedById.get(update.nodeId());
+            if (node != null && node.getNodeType() == VirtualNodeType.FILE && update.nodeId() != null) {
+                restoredFileNodeIds.add(update.nodeId());
+            }
+        }
+        if (!restoredFileNodeIds.isEmpty()) {
+            applicationEventPublisher.publishEvent(
+                new RecycleRestoreService.NodesRestoredEvent(List.copyOf(restoredFileNodeIds))
+            );
+        }
     }
 
     private List<Long> validateAndDeduplicateNodeIds(List<Long> rawIds) {

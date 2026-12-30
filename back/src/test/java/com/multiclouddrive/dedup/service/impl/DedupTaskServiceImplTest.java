@@ -149,8 +149,8 @@ class DedupTaskServiceImplTest {
 
         ArgumentCaptor<DedupFunnelExecutor.ExecutionOptions> optionsCaptor =
             ArgumentCaptor.forClass(DedupFunnelExecutor.ExecutionOptions.class);
-        verify(dedupFunnelExecutor).executeTask(eq(101L), optionsCaptor.capture());
-        verify(dedupFunnelExecutor).executeTask(eq(102L), any());
+        verify(dedupFunnelExecutor).executeTask(eq(101L), isNull(), optionsCaptor.capture());
+        verify(dedupFunnelExecutor).executeTask(eq(102L), eq(5L), any());
         assertThat(optionsCaptor.getValue().sourceFailureCircuitThreshold()).isEqualTo(3);
         assertThat(optionsCaptor.getValue().maxWarningEntries()).isEqualTo(15);
     }
@@ -248,13 +248,13 @@ class DedupTaskServiceImplTest {
             return null;
         }).when(dedupScanTaskExecutor).execute(any(Runnable.class));
         doThrow(new IllegalStateException("boom"))
-            .when(dedupFunnelExecutor).executeTask(eq(302L), any());
+            .when(dedupFunnelExecutor).executeTask(eq(302L), isNull(), any());
 
         DedupTaskResponse accepted = service.triggerScan(null);
         assertThat(accepted.id()).isEqualTo(302L);
         verify(dedupTaskMapper).markFailedPreservingMetrics(eq(302L), any(), any());
 
-        doAnswer(invocation -> null).when(dedupFunnelExecutor).executeTask(eq(303L), any());
+        doAnswer(invocation -> null).when(dedupFunnelExecutor).executeTask(eq(303L), isNull(), any());
         assertThat(service.triggerScan(null).id()).isEqualTo(303L);
         verify(dedupTaskMapper, times(3)).insert(any(DedupTask.class));
     }

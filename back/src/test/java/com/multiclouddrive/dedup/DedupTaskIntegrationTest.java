@@ -163,6 +163,7 @@ class DedupTaskIntegrationTest {
         assertThat(dedupScanTaskExecutor.getThreadNamePrefix()).isEqualTo("mcd-dedup-scan-");
         assertThat(dedupScanTaskExecutor.getCorePoolSize()).isEqualTo(1);
         assertThat(dedupScanTaskExecutor.getMaxPoolSize()).isEqualTo(1);
+        assertThat(dedupScanTaskExecutor.getQueueCapacity()).isEqualTo(1);
     }
 
     /**
@@ -214,8 +215,8 @@ class DedupTaskIntegrationTest {
         assertThat(scopedDone.path("reclaimableBytes").asLong()).isEqualTo(dupContent.length);
         assertThat(scopedDone.path("durationMs").asLong()).isGreaterThanOrEqualTo(0L);
         assertThat(scopedDone.path("finishedAt").asText()).isNotBlank();
-        awaitExecutorIdle();
 
+        // 依赖容量为 1 的有界队列吸收单线程退出交接窗口，不等待线程池完全空闲即可紧接发起下一轮扫描
         String fullRespBody = mockMvc.perform(post("/api/v1/dedup/scan"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.data.scopeSourceId").doesNotExist())

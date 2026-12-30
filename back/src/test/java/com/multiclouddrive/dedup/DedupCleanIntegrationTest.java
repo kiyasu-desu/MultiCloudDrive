@@ -309,6 +309,55 @@ class DedupCleanIntegrationTest {
         assertThat(actions).containsExactlyInAnyOrder(DedupItemActionStatus.KEPT, DedupItemActionStatus.CLEANED);
     }
 
+    /**
+     * 验证已清洗副本经回收站直接还原（不走快照回滚）后，关联查重项与幸存 KEPT 项同事务复位为 PENDING
+     *
+     * @throws Exception MockMvc 异常
+     */
+    @Test
+    void shouldResetDedupActionStatusWhenCleanedFileRestoredFromRecycleBin() throws Exception {
+        StorageSource source = createSource("restore-sync");
+        DedupTask task = createTask(source.getId());
+        DedupGroup group = createGroup(task.getId(), "e".repeat(64), 1000L, 3, 2000L);
+        VirtualNode n1 = createFile(source.getId(), "r1", "r1.bin", 1000L);
+        VirtualNode n2 = createFile(source.getId(), "r2", "r2.bin", 1000L);
+        VirtualNode n3 = createFile(source.getId(), "r3", "r3.bin", 1000L);
+        DedupGroupItem i1 = addItem(group.getId(), n1.getId(), true);
+        DedupGroupItem i2 = addItem(group.getId(), n2.getId(), false);
+        DedupGroupItem i3 = addItem(group.getId(), n3.getId(), false);
+
+        String body1 = mockMvc.perform(post("/api/v1/dedup/clean").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"itemIds\":[" + i2.getId() + "]}"))
+            .andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        createdBatchIds.add(objectMapper.readTree(body1).path("data").path("batchId").asText());
+
+        String body2 = mockMvc.perform(post("/api/v1/dedup/clean").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"itemIds\":[" + i3.getId() + "]}"))
+            .andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        createdBatchIds.add(objectMapper.readTree(body2).path("data").path("batchId").asText());
+        assertThat(dedupGroupItemMapper.selectById(i1.getId()).getActionStatus()).isEqualTo(DedupItemActionStatus.KEPT);
+
+        String restoreBody = mockMvc.perform(post("/api/v1/recycle/restore")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"nodeIds\":[" + n3.getId() + "]}"))
+            .andExpect(status().isOk())
+            .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        createdBatchIds.add(objectMapper.readTree(restoreBody).path("data").path("batchId").asText());
+
+        assertThat(virtualNodeMapper.selectById(n3.getId()).getStatus()).isEqualTo(VirtualNodeStatus.ACTIVE);
+        assertThat(dedupGroupItemMapper.selectById(i3.getId()).getActionStatus()).isEqualTo(DedupItemActionStatus.PENDING);
+        assertThat(dedupGroupItemMapper.selectById(i1.getId()).getActionStatus()).isEqualTo(DedupItemActionStatus.PENDING);
+        assertThat(dedupGroupItemMapper.selectById(i2.getId()).getActionStatus()).isEqualTo(DedupItemActionStatus.CLEANED);
+
+        mockMvc.perform(get("/api/v1/dedup/groups").param("taskId", String.valueOf(task.getId())))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.items[0].groupStatus").value("PENDING"))
+            .andExpect(jsonPath("$.data.items[0].activeFileCount").value(2))
+            .andExpect(jsonPath("$.data.items[0].remainingReclaimableBytes").value(1000));
+    }
+
     private String invokeConcurrentClean(CountDownLatch ready, CountDownLatch start, Long itemId) throws Exception {
         ready.countDown();
         start.await(CONCURRENT_TIMEOUT_SECONDS, TimeUnit.SECONDS);

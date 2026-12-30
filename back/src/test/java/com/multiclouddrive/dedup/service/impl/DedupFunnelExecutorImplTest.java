@@ -374,6 +374,24 @@ class DedupFunnelExecutorImplTest {
         assertThat(chunks.get(2)).hasSize(501).first().isEqualTo(2001L);
     }
 
+    /**
+     * 验证期望单源扫描但任务进入执行前目标空源被删除（外键置空）时直接终止为 {@code FAILED}，绝不升级为全库扫描
+     */
+    @Test
+    void shouldFailTaskInsteadOfExpandingToFullScanWhenExpectedScopeSourceDeleted() {
+        DedupTask task = runningTask(null);
+        DedupTask failed = new DedupTask();
+        failed.setId(TASK_ID);
+        failed.setStatus(DedupTaskStatus.FAILED);
+        when(dedupTaskMapper.selectById(TASK_ID)).thenReturn(task, failed);
+        when(dedupTaskMapper.markFailed(eq(TASK_ID), eq(0), eq(0), eq(0), any(), any(Instant.class))).thenReturn(1);
+
+        DedupTask result = executor.executeTask(TASK_ID, 10L, ExecutionOptions.defaults());
+        assertThat(result.getStatus()).isEqualTo(DedupTaskStatus.FAILED);
+        verify(dedupTaskMapper, never()).selectScanCandidates(any());
+        verify(dedupTaskMapper).markFailed(eq(TASK_ID), eq(0), eq(0), eq(0), any(), any(Instant.class));
+    }
+
     private DedupTask runningTask(Long scopeSourceId) {
         DedupTask task = new DedupTask();
         task.setId(TASK_ID);
