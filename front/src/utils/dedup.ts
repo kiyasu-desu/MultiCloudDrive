@@ -40,6 +40,9 @@ export interface DedupFunnelMetrics {
   l2Candidates: number
   duplicateGroups: number
   reclaimableBytes: number
+  l1Completed: boolean
+  l2Completed: boolean
+  l3Completed: boolean
   l1FilteredCount: number
   l1FilterRate: number
   l1RetentionPercent: number
@@ -74,6 +77,7 @@ export interface DedupSelectionSummary {
   selectedCount: number
   affectedGroupCount: number
   estimatedReclaimableBytes: number
+  isUpperBoundEstimate: boolean
   violatedGroupIds: number[]
   exceedsBatchLimit: boolean
   canSubmit: boolean
@@ -207,10 +211,14 @@ export function getDedupItemActionStatusMeta(actionStatus: string | null | undef
  * 计算三级漏斗各阶段过滤数量、过滤率与保留率（无除零 NaN / Infinity 风险）
  */
 export function computeDedupFunnelMetrics(
-  task: Pick<
-    DedupTaskResponse,
-    'scannedFiles' | 'l1Candidates' | 'l2Candidates' | 'duplicateGroups' | 'reclaimableBytes'
-  > | null | undefined
+  task:
+    | (Pick<
+        DedupTaskResponse,
+        'scannedFiles' | 'l1Candidates' | 'l2Candidates' | 'duplicateGroups' | 'reclaimableBytes'
+      > &
+        Partial<Pick<DedupTaskResponse, 'status'>>)
+    | null
+    | undefined
 ): DedupFunnelMetrics {
   if (!task) {
     return {
@@ -219,6 +227,9 @@ export function computeDedupFunnelMetrics(
       l2Candidates: 0,
       duplicateGroups: 0,
       reclaimableBytes: 0,
+      l1Completed: false,
+      l2Completed: false,
+      l3Completed: false,
       l1FilteredCount: 0,
       l1FilterRate: 0,
       l1RetentionPercent: 0,
@@ -235,8 +246,13 @@ export function computeDedupFunnelMetrics(
   const duplicateGroups = sanitizeNonNegativeInt(task.duplicateGroups)
   const reclaimableBytes = sanitizeNonNegativeInt(task.reclaimableBytes)
 
-  const l1FilteredCount = Math.max(0, scannedFiles - l1Candidates)
-  const l2FilteredCount = Math.max(0, l1Candidates - l2Candidates)
+  const isCompleted = task.status === undefined || task.status === 'COMPLETED'
+  const l1Completed = isCompleted || scannedFiles > 0
+  const l2Completed = isCompleted || l2Candidates > 0
+  const l3Completed = isCompleted
+
+  const l1FilteredCount = l1Completed ? Math.max(0, scannedFiles - l1Candidates) : 0
+  const l2FilteredCount = l2Completed ? Math.max(0, l1Candidates - l2Candidates) : 0
 
   return {
     scannedFiles,
@@ -244,13 +260,18 @@ export function computeDedupFunnelMetrics(
     l2Candidates,
     duplicateGroups,
     reclaimableBytes,
+    l1Completed,
+    l2Completed,
+    l3Completed,
     l1FilteredCount,
-    l1FilterRate: roundPercent(l1FilteredCount, scannedFiles),
-    l1RetentionPercent: roundPercent(l1Candidates, scannedFiles),
+    l1FilterRate: l1Completed ? roundPercent(l1FilteredCount, scannedFiles) : 0,
+    l1RetentionPercent: l1Completed ? roundPercent(l1Candidates, scannedFiles) : 0,
     l2FilteredCount,
-    l2FilterRate: roundPercent(l2FilteredCount, l1Candidates),
-    l2RetentionPercent: roundPercent(l2Candidates, scannedFiles),
-    overallPreL3FilterRate: roundPercent(Math.max(0, scannedFiles - l2Candidates), scannedFiles)
+    l2FilterRate: l2Completed ? roundPercent(l2FilteredCount, l1Candidates) : 0,
+    l2RetentionPercent: l2Completed ? roundPercent(l2Candidates, scannedFiles) : 0,
+    overallPreL3FilterRate: l2Completed
+      ? roundPercent(Math.max(0, scannedFiles - l2Candidates), scannedFiles)
+      : 0
   }
 }
 
@@ -325,6 +346,9 @@ export function getDedupItemSelectionGuard(
   }
   if (item.nodeStatus === 'PURGED') {
     return {selectable: false, disabled: true, reason: '该副本已被彻底销毁，无法清理'}
+  }
+  if (item.nodeStatus !== 'ACTIVE') {
+    return {selectable: false, disabled: true, reason: '该副本当前非活跃状态，无法清理'}
   }
 
   const activeItems = group.items.filter((member) => member.nodeStatus === 'ACTIVE')
@@ -437,6 +461,7 @@ export function summarizeDedupSelection(
   let selectedCount = 0
   let affectedGroupCount = 0
   let estimatedReclaimableBytes = 0
+  let isUpperBoundEstimate = false
   const violatedGroupIds: number[] = []
 
   for (const group of groups) {
@@ -455,6 +480,16 @@ export function summarizeDedupSelection(
     const fileSize = sanitizeNonNegativeInt(group.fileSize)
     const groupRemainingCap = sanitizeNonNegativeInt(group.remainingReclaimableBytes)
     estimatedReclaimableBytes += Math.min(groupSelectedCount * fileSize, groupRemainingCap)
+
+    const maxDistinctReclaimable = Math.max(0, activeItems.length - 1) * fileSize
+    if (
+      fileSize > 0 &&
+      groupRemainingCap > 0 &&
+      groupRemainingCap < maxDistinctReclaimable &&
+      groupSelectedCount < activeItems.length - 1
+    ) {
+      isUpperBoundEstimate = true
+    }
   }
 
   const limit = Math.max(0, Math.floor(maxBatchSize))
@@ -473,6 +508,7 @@ export function summarizeDedupSelection(
     selectedCount,
     affectedGroupCount,
     estimatedReclaimableBytes,
+    isUpperBoundEstimate,
     violatedGroupIds,
     exceedsBatchLimit,
     canSubmit: blockingReason === null,
@@ -491,6 +527,9 @@ export function getDedupItemPreviewGuard(
   }
   if (item.nodeStatus === 'PURGED') {
     return {previewable: false, reason: '文件已被彻底销毁，无法预览'}
+  }
+  if (item.nodeStatus !== 'ACTIVE') {
+    return {previewable: false, reason: '该副本当前非活跃状态，无法预览'}
   }
   if (item.storageHealthStatus === 'DISABLED') {
     return {previewable: false, reason: '所属存储源已停用，无法预览'}
