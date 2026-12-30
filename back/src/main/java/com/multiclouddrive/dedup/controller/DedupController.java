@@ -1,9 +1,12 @@
 package com.multiclouddrive.dedup.controller;
 
 import com.multiclouddrive.common.api.ApiResponse;
+import com.multiclouddrive.dedup.dto.DedupCleanRequest;
+import com.multiclouddrive.dedup.dto.DedupCleanResponse;
 import com.multiclouddrive.dedup.dto.DedupGroupPageResponse;
 import com.multiclouddrive.dedup.dto.DedupScanRequest;
 import com.multiclouddrive.dedup.dto.DedupTaskResponse;
+import com.multiclouddrive.dedup.service.DedupCleanService;
 import com.multiclouddrive.dedup.service.DedupGroupQueryService;
 import com.multiclouddrive.dedup.service.DedupGroupQueryService.QueryParams;
 import com.multiclouddrive.dedup.service.DedupTaskService;
@@ -36,6 +39,11 @@ public class DedupController {
      * 冗余簇分页筛选与实时状态聚合查询服务
      */
     private final DedupGroupQueryService dedupGroupQueryService;
+
+    /**
+     * 冗余副本防整组全删安全清洗服务
+     */
+    private final DedupCleanService dedupCleanService;
 
     /**
      * 触发跨源或指定存储源的三级漏斗精确查重扫描任务
@@ -101,5 +109,16 @@ public class DedupController {
         return ApiResponse.ok(dedupGroupQueryService.listGroups(
             new QueryParams(taskId, keyword, storageSourceId, status, sortBy, sortOrder, page, pageSize)
         ));
+    }
+
+    /**
+     * 批量安全清洗选中的冗余副本（移入虚拟回收站并写入 {@code DEDUP_CLEAN} 操作快照）
+     *
+     * @param request 待清理成员 ID 列表（1～200 项，须属同一查重任务）
+     * @return 含快照批次号、清理数量与预计释放字节数的脱敏响应
+     */
+    @PostMapping("/clean")
+    public ApiResponse<DedupCleanResponse> cleanItems(@Valid @RequestBody DedupCleanRequest request) {
+        return ApiResponse.ok(dedupCleanService.cleanItems(request));
     }
 }
