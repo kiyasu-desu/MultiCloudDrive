@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   DataAnalysis,
@@ -15,6 +15,7 @@ import { useAppStore } from '@/stores/app'
 
 const route = useRoute()
 const appStore = useAppStore()
+const mainContentRef = ref<HTMLElement | null>(null)
 
 const navItems = [
   { path: '/dashboard', label: '全景看板', icon: DataAnalysis },
@@ -40,6 +41,20 @@ const statusMeta = computed(() => {
       return { type: 'info' as const, label: '待检测' }
   }
 })
+
+function resetMainScroll() {
+  if (mainContentRef.value) {
+    mainContentRef.value.scrollTop = 0
+    mainContentRef.value.scrollLeft = 0
+  }
+}
+
+watch(
+  [() => route.path, () => route.query.dir, () => route.query.tab],
+  () => {
+    resetMainScroll()
+  }
+)
 
 onMounted(() => {
   appStore.refreshHealth()
@@ -109,7 +124,7 @@ onMounted(() => {
         </div>
       </header>
 
-      <main id="main-content" class="app-main" tabindex="-1">
+      <main id="main-content" ref="mainContentRef" class="app-main" tabindex="-1">
         <RouterView />
       </main>
     </div>
@@ -120,7 +135,11 @@ onMounted(() => {
 .app-shell {
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
-  min-block-size: 100dvb;
+  grid-template-rows: minmax(0, 1fr);
+  block-size: 100vh;
+  block-size: 100dvb;
+  max-block-size: 100%;
+  overflow: clip;
   transition: grid-template-columns 0.2s ease;
 }
 
@@ -131,15 +150,16 @@ onMounted(() => {
 .app-sidebar {
   display: flex;
   flex-direction: column;
+  min-block-size: 0;
+  overflow: clip;
   background-color: var(--mcd-bg-sidebar);
   border-inline-end: 1px solid var(--mcd-border);
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .brand {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 12px;
   block-size: var(--header-height);
   padding-inline: 18px;
@@ -179,6 +199,10 @@ onMounted(() => {
 }
 
 .sidebar-nav {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding-block: 12px;
   padding-inline: 10px;
 }
@@ -228,8 +252,9 @@ onMounted(() => {
 
 .app-body {
   display: grid;
-  grid-template-rows: var(--header-height) minmax(0, 1fr);
+  grid-template-rows: minmax(var(--header-height), auto) minmax(0, 1fr);
   min-inline-size: 0;
+  min-block-size: 0;
 }
 
 .app-header {
@@ -237,7 +262,9 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
+  min-block-size: var(--header-height);
+  padding-block: 8px;
   padding-inline: 20px;
   background-color: var(--mcd-bg-surface);
   border-block-end: 1px solid var(--mcd-border);
@@ -262,6 +289,8 @@ onMounted(() => {
 }
 
 .app-main {
+  min-inline-size: 0;
+  min-block-size: 0;
   padding-block: 24px;
   padding-inline: 24px;
   overflow-y: auto;
