@@ -594,7 +594,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <search class="filter-bar">
+      <div role="search" class="filter-bar" aria-label="筛选当前目录文件">
         <div class="filter-controls">
           <el-input
             v-model="keyword"
@@ -641,7 +641,7 @@ onBeforeUnmount(() => {
         <span class="path-indicator" :title="currentPath">
           <code>{{ currentPath }}</code>
         </span>
-      </search>
+      </div>
 
       <div
         v-if="selectedNodes.length > 0"
