@@ -271,7 +271,7 @@ defineExpose({
       @close="rollbackNotice = null"
     />
 
-    <search class="filter-bar">
+    <div role="search" class="filter-bar" aria-label="筛选操作快照批次">
       <div class="filter-controls">
         <el-input
           v-model="keyword"
@@ -325,7 +325,7 @@ defineExpose({
           刷新
         </el-button>
       </div>
-    </search>
+    </div>
 
     <el-alert
       v-if="loadError"

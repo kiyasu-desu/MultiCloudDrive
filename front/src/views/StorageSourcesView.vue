@@ -426,7 +426,7 @@ onMounted(() => {
 
     <el-card shadow="never" class="table-card">
       <template #header>
-        <search class="filter-bar" aria-label="筛选异构存储源">
+        <div role="search" class="filter-bar" aria-label="筛选异构存储源">
           <div class="filter-controls">
             <el-input
               v-model="keyword"
@@ -475,7 +475,7 @@ onMounted(() => {
           <span class="filter-count">
             显示 {{ filteredSources.length }} / {{ sources.length }} 个节点
           </span>
-        </search>
+        </div>
       </template>
 
       <el-alert

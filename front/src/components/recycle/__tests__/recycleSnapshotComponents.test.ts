@@ -360,20 +360,12 @@ const ElTreeStub = defineComponent({
   }
 })
 
-const SearchLandmarkStub = defineComponent({
-  name: 'SearchLandmark',
-  setup(_, {slots, attrs}) {
-    return () => h('search', attrs, slots.default?.())
-  }
-})
-
 const baseMountOptions = {
   global: {
     directives: {
       loading: vLoadingStub
     },
     stubs: {
-      search: SearchLandmarkStub,
       ElButton: ElButtonStub,
       ElSelect: ElSelectStub,
       ElOption: ElOptionStub,
@@ -521,6 +513,11 @@ describe('recycle and snapshot Vue components', () => {
     const wrapper = mount(RecycleBinPanel, baseMountOptions)
     await flushPromises()
 
+    // 确认筛选栏以 div[role="search"] 渲染，避免 <search> 与 Search 图标同名冲突
+    expect(wrapper.find('div[role="search"].filter-bar').exists()).toBe(true)
+    expect(wrapper.find('search').exists()).toBe(false)
+    expect(wrapper.find('div[role="search"].filter-bar input').exists()).toBe(true)
+
     // M3: 未知健康状态安全兜底渲染
     expect(wrapper.text()).toContain('未知')
 
@@ -660,6 +657,9 @@ describe('recycle and snapshot Vue components', () => {
 
     const wrapper = mount(SnapshotHistoryPanel, baseMountOptions)
     await flushPromises()
+    expect(wrapper.find('div[role="search"].filter-bar').exists()).toBe(true)
+    expect(wrapper.find('search').exists()).toBe(false)
+    expect(wrapper.find('div[role="search"].filter-bar input').exists()).toBe(true)
     expect(apiMocks.listSnapshotBatches).toHaveBeenCalledTimes(1)
 
     const opSelect = wrapper.find('select[aria-label="按操作类型筛选"]')

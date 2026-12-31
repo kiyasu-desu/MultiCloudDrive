@@ -371,7 +371,7 @@ defineExpose({
       @close="deferredAlert = ''"
     />
 
-    <search class="filter-bar">
+    <div role="search" class="filter-bar" aria-label="筛选回收站条目">
       <div class="filter-controls">
         <el-input
           v-model="keyword"
@@ -427,7 +427,7 @@ defineExpose({
           清空回收站
         </el-button>
       </div>
-    </search>
+    </div>
 
     <div
       v-if="selectedItems.length > 0"
