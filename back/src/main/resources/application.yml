@@ -71,3 +71,13 @@ mcd:
       await-termination-seconds: 30
       source-failure-circuit-threshold: 2
       max-warning-entries: 20
+  throttle:
+    default-mode: FULL_SPEED
+    quiet-upload-limit-bytes-per-sec: 524288
+    quiet-download-limit-bytes-per-sec: 2097152
+    min-limit-bytes-per-sec: 16384
+    max-limit-bytes-per-sec: 1073741824
+    slice-window-ms: 100
+    burst-window-ms: 250
+    min-slice-bytes: 4096
+    apply-to-local: false
