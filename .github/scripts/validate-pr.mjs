@@ -34,6 +34,7 @@ export const ALLOWED_SCOPES = [
   'snapshot',
   'dedup',
   'dashboard',
+  'throttle',
   'web',
   'docs',
 ];

@@ -40,6 +40,7 @@ describe('validatePrTitle', () => {
       'fix(infra): 后端接入 .env 端口配置并将 CORS 来源动态配置化',
       'chore(repo): 添加 PR 标题与正文模板及自动校验工作流',
       'feat(docs): 补充资料说明与架构演进记录',
+      'feat(throttle): 实现全局动态令牌桶与限流输入流核心组件',
     ];
 
     for (const title of validTitles) {
